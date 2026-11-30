@@ -75,6 +75,8 @@ pub fn run() {
             lpszClassName: class_name.as_ptr(),
             hInstance: instance(),
             lpfnWndProc: Some(window_proc),
+            // build.rs embeds icon/JiraLight.ico as icon group 1.
+            hIcon: LoadIconW(instance(), 1 as windows_sys::core::PCWSTR),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_BTNFACE as usize + 1) as _,
             ..zeroed()

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#3B4FD8"/>
+      <stop offset="1" stop-color="#141B4D"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="365" r="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFC94D" stop-opacity="0.75"/>
+      <stop offset="0.45" stop-color="#FFB020" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFB020" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lit" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE08A"/>
+      <stop offset="1" stop-color="#FFB224"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+
+  <!-- soft drop shadow -->
+  <rect x="100" y="112" width="824" height="824" rx="185" fill="#000" opacity="0.22"/>
+  <!-- tile -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#glow)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#sheen)"/>
+  </g>
+
+  <!-- board: three columns of cards -->
+  <g fill="#FFFFFF">
+    <rect x="228" y="236" width="160" height="150" rx="30" opacity="0.92"/>
+    <rect x="228" y="414" width="160" height="210" rx="30" opacity="0.62"/>
+    <rect x="228" y="652" width="160" height="136" rx="30" opacity="0.36"/>
+
+    <rect x="432" y="508" width="160" height="170" rx="30" opacity="0.62"/>
+    <rect x="432" y="706" width="160" height="82" rx="30" opacity="0.36"/>
+
+    <rect x="636" y="236" width="160" height="118" rx="30" opacity="0.92"/>
+    <rect x="636" y="382" width="160" height="168" rx="30" opacity="0.62"/>
+  </g>
+  <!-- the lit card: the issue in focus -->
+  <rect x="432" y="236" width="160" height="244" rx="30" fill="url(#lit)"/>
+  <g fill="#7A4A00" opacity="0.55">
+    <rect x="462" y="276" width="100" height="18" rx="9"/>
+    <rect x="462" y="310" width="64" height="18" rx="9"/>
+  </g>
+</svg>
