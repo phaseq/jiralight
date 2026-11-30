@@ -1,6 +1,7 @@
 mod cache;
 mod download;
 mod media;
+mod people;
 #[cfg(test)]
 mod tests;
 mod workflows;
@@ -38,6 +39,7 @@ pub struct Client {
     cache: cache::Cache,
     workflows: workflows::Workflows,
     worklogs: worklogs::Worklogs,
+    people: people::People,
     /// Cache for attachments opened in a viewer. See `download::opened_files`.
     files: std::path::PathBuf,
     #[cfg(test)]
@@ -108,6 +110,7 @@ impl Client {
             cache: cache::Cache::default(),
             workflows: workflows::Workflows::default(),
             worklogs: worklogs::Worklogs::default(),
+            people: people::People::default(),
             files: download::opened_files(&host),
             #[cfg(test)]
             fixture: None,
@@ -153,6 +156,7 @@ impl Client {
                 Ok(saved)
             }
             "comment" => self.comment(issue_key(data)?, data),
+            "users" => self.people.load(self),
             "download" => self.download(data),
             "attachment_file" => self.attachment_file(data),
             "download_all" => self.download_all(data),
@@ -675,25 +679,26 @@ impl Client {
         )
     }
 
-    /// Adds a comment. A reply names its thread's top-level comment and mentions
-    /// the person it answers, as Jira's own Reply action does.
+    /// Adds a comment. "@Name" becomes a mention for a person in `mentions`, such as
+    /// the author a reply answers, or for a uniquely named person from "users".
+    /// A reply names its thread's top-level comment.
     fn comment(&self, key: &str, data: &Value) -> Result<Value> {
         let text = string(data, "text")?.trim();
         if text.is_empty() {
             return Err("Enter a comment.".into());
         }
-        let mut body = document(text);
-        if let Some(account) = data["mention"]["id"].as_str().filter(|id| !id.is_empty()) {
-            let name = data["mention"]["name"].as_str().unwrap_or("User");
-            let mention =
-                json!({"type": "mention", "attrs": {"id": account, "text": format!("@{name}")}});
-            if let Some(first) = body
-                .pointer_mut("/content/0/content")
-                .and_then(Value::as_array_mut)
-            {
-                first.splice(0..0, [mention, json!({"type": "text", "text": " "})]);
-            }
-        }
+        let chosen: Vec<_> = data["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|person| {
+                Some(people::Person {
+                    id: person["id"].as_str().filter(|id| !id.is_empty())?.into(),
+                    name: person["name"].as_str()?.into(),
+                })
+            })
+            .collect();
+        let body = people::document(text, &chosen, self.people.known());
         let thread = match data["thread"].as_str() {
             Some(id) => Some(id.parse::<u64>().map_err(|_| "Invalid comment thread.")?),
             None => None,
@@ -840,13 +845,7 @@ fn api_error(response: Response<Body>) -> String {
 }
 
 fn document(text: &str) -> Value {
-    json!({"type": "doc", "version": 1, "content": text.lines().map(|line| {
-        if line.is_empty() {
-            json!({"type": "paragraph"})
-        } else {
-            json!({"type": "paragraph", "content": [{"type": "text", "text": line}]})
-        }
-    }).collect::<Vec<_>>()})
+    people::document(text, &[], &[])
 }
 
 /// Orders comments as Jira shows them: each top-level comment followed by its replies.

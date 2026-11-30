@@ -16,6 +16,10 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private let worklogQueue = DispatchQueue(label: "Jira worklog totals", qos: .utility)
     private var worklogTicket = UUID()
     private let workflowQueue = DispatchQueue(label: "Jira workflow lookup", qos: .utility)
+    private let peopleQueue = DispatchQueue(label: "Jira people", qos: .utility)
+    /// Names offered for mentions. Loaded once per connection.
+    private var people: [String] = []
+    private var peopleStatus = "Loading people to mention…"
     private var workflowTicket = UUID()
     private var workflowPending: ArraySlice<JSONObject> = []
     private var pendingState: String?
@@ -79,6 +83,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         if let token = settings.token(),
            let saved = try? JiraConnection(settings: settings, token: token) {
             connection = saved
+            loadPeople()
             loadSprints()
         } else {
             showSettings()
@@ -303,6 +308,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             today.stringValue = "Today · —"
             today.toolTip = nil
             connection = client
+            loadPeople()
             editingIssue = false
             downloadingAll = false
             loadingBoard = false
@@ -1004,19 +1010,37 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
 
     @objc private func replyToComment(_ sender: ItemButton) { comment(answering: sender.item) }
 
-    /// Adds a comment, or a reply that joins the answered comment's thread and mentions its author.
+    private func loadPeople() {
+        people = []
+        peopleStatus = "Loading people to mention…"
+        request("users", on: peopleQueue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let value):
+                self.people = (value as? [JSONObject] ?? []).compactMap { $0["name"] as? String }
+                self.peopleStatus = "Type @ to mention someone."
+            case .failure(let error):
+                self.peopleStatus = "People to mention are unavailable. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Adds a comment, or a reply that joins the answered comment's thread.
+    /// A reply starts with a mention of the answered author, as in Jira.
     private func comment(answering target: JSONObject?) {
         guard let key = selectedKey, !editingIssue else { return }
         let author = target?["author"] as? String ?? "Unknown author"
         let text = target == nil
             ? composeComment(title: "Add Comment to \(key)", button: "Comment")
             : composeComment(title: "Reply to \(author)", button: "Reply",
-                             note: "Jira mentions \(author) and adds your reply to the thread.")
+                             note: "Your reply joins this comment's thread.", text: "@\(author) ")
         guard let text else { return }
         var args: JSONObject = ["key": key, "text": text]
         if let target, let thread = target["thread"] as? String {
             args["thread"] = thread
-            args["mention"] = ["id": target["author_id"] as? String ?? "", "name": author]
+            if let id = target["author_id"] as? String, !id.isEmpty {
+                args["mentions"] = [["id": id, "name": author]]
+            }
         }
         editingIssue = true
         updateActions()
@@ -1039,21 +1063,15 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         }
     }
 
-    private func composeComment(title: String, button: String, note: String = "") -> String? {
+    private func composeComment(title: String, button: String, note: String = "", text: String = "") -> String? {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = note
         alert.addButton(withTitle: button)
         alert.addButton(withTitle: "Cancel")
-        let scroll = NSTextView.scrollableTextView()
-        scroll.frame = NSRect(x: 0, y: 0, width: 380, height: 150)
-        scroll.borderType = .bezelBorder
-        guard let editor = scroll.documentView as? NSTextView else { return nil }
-        editor.isRichText = false
-        editor.allowsUndo = true
-        editor.font = .systemFont(ofSize: 13)
-        editor.setAccessibilityLabel("Comment")
-        alert.accessoryView = scroll
+        let composer = CommentComposer(text: text, people: people, hint: peopleStatus)
+        let editor = composer.editor
+        alert.accessoryView = composer
         alert.window.initialFirstResponder = editor
         return alert.runModal() == .alertFirstButtonReturn ? editor.string : nil
     }

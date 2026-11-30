@@ -144,6 +144,7 @@ enum Tag {
     DownloadAll(String),
     Comment(String),
     OpenFile(String),
+    People,
 }
 struct Completion {
     generation: u64,
@@ -217,6 +218,9 @@ struct App {
     media: Option<mpsc::Sender<Job>>,
     workflow_worker: Option<mpsc::Sender<Job>>,
     worklog_worker: Option<mpsc::Sender<Job>>,
+    people_worker: Option<mpsc::Sender<Job>>,
+    /// Names offered for mentions. Loaded once per connection.
+    people: Vec<String>,
     settings: Settings,
     view_filters: SprintFilters,
     client: Option<Arc<Client>>,
@@ -256,6 +260,8 @@ impl App {
             media: None,
             workflow_worker: None,
             worklog_worker: None,
+            people_worker: None,
+            people: Vec::new(),
             settings: Settings::load(),
             view_filters: SprintFilters::default(),
             client: None,
@@ -455,6 +461,7 @@ impl App {
         self.media = Some(worker(self.window, self.send_response.clone()));
         self.workflow_worker = Some(worker(self.window, self.send_response.clone()));
         self.worklog_worker = Some(worker(self.window, self.send_response.clone()));
+        self.people_worker = Some(worker(self.window, self.send_response.clone()));
         if let Some(client) = self
             .settings
             .token()
@@ -485,6 +492,8 @@ impl App {
         self.populate_assignees();
         self.filter();
         self.load_sprints();
+        self.people.clear();
+        self.request("users", Value::Null, Tag::People);
     }
 
     fn configure(&mut self) {
@@ -541,6 +550,7 @@ impl App {
             Tag::Media(_, _) => &self.media,
             Tag::Workflow(_) => &self.workflow_worker,
             Tag::Today(_) => &self.worklog_worker,
+            Tag::People => &self.people_worker,
             _ => &self.worker,
         };
         if let (Some(client), Some(queue)) = (&self.client, queue) {
@@ -1041,6 +1051,13 @@ impl App {
                     Err(error) => self.error(&error),
                 }
             }
+            (Tag::People, Ok(people)) => {
+                self.people = array(&people)
+                    .iter()
+                    .map(|person| value_str(&person["name"]).to_owned())
+                    .collect();
+            }
+            (Tag::People, Err(_)) => {}
             (Tag::OpenFile(name), result) => match result {
                 Ok(path) => {
                     self.notice(&format!("Opened {name}."));
@@ -1178,7 +1195,13 @@ impl App {
             ),
             None => (format!("Add Comment to {key}"), "Comment"),
         };
-        let fields = [Field("Comment".into(), Input::Multiline(String::new()))];
+        // A reply starts with a mention of the answered author, as in Jira.
+        let text = target
+            .as_ref()
+            .map(|comment| format!("@{} ", value_str(&comment["author"])))
+            .unwrap_or_default();
+        let people = self.people.clone();
+        let fields = [Field("Comment".into(), Input::Comment { text, people })];
         let Some(answers) = form::show(self.window, &title, button, &fields) else {
             return;
         };
@@ -1188,7 +1211,7 @@ impl App {
         let mut args = json!({"key": key, "text": text});
         if let Some(comment) = target {
             args["thread"] = comment["thread"].clone();
-            args["mention"] = json!({"id": comment["author_id"], "name": comment["author"]});
+            args["mentions"] = json!([{"id": comment["author_id"], "name": comment["author"]}]);
         }
         self.editing = true;
         self.update_actions();

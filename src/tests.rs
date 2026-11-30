@@ -624,8 +624,8 @@ fn comments_follow_jira_threads_and_replies_mention_the_author() {
     assert_eq!(detail["comments"][1]["author_id"], "Morgan-id");
     assert_eq!(detail["comments"][0]["created"], 1_796_025_600_000u64);
 
-    let answer = json!({"key": "EX-1", "text": "  Thanks!\nSecond line  ", "thread": "1",
-                        "mention": {"id": "Morgan-id", "name": "Morgan"}});
+    let answer = json!({"key": "EX-1", "text": "  @Morgan Thanks!\nSecond line  ", "thread": "1",
+                        "mentions": [{"id": "Morgan-id", "name": "Morgan"}]});
     let outcome = client.call("comment", &answer).unwrap();
     assert_eq!(outcome, json!({"reply": true, "threaded": true}));
     assert!(client
@@ -643,8 +643,7 @@ fn comments_follow_jira_threads_and_replies_mention_the_author() {
         posted[0]["body"]["content"][0]["content"],
         json!([
             {"type": "mention", "attrs": {"id": "Morgan-id", "text": "@Morgan"}},
-            {"type": "text", "text": " "},
-            {"type": "text", "text": "Thanks!"}
+            {"type": "text", "text": " Thanks!"}
         ])
     );
     assert_eq!(
@@ -716,4 +715,87 @@ fn opened_attachments_stay_cached_for_a_day() {
     drop(later);
     assert!(!cache.join("19").exists());
     std::fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn people_load_once_and_names_become_mentions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pages = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = pages.clone();
+    let posted = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let bodies = posted.clone();
+    let mut client = mock_client();
+    client.fixture = Some(Box::new(move |method, path, query, payload| {
+        Ok(match (method, path) {
+            ("GET", "/rest/api/3/users/search") => {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let query = pairs(query);
+                assert_eq!(query["maxResults"], "1000");
+                let person = |id: &str, name: &str| json!({"accountId": id, "displayName": name, "active": true, "accountType": "atlassian"});
+                let users = match query["startAt"] {
+                    "0" => json!([
+                        person("sam", "Sam"),
+                        person("alex-smith", "Alex Smith"),
+                        {"accountId": "gone", "displayName": "Former", "active": false, "accountType": "atlassian"},
+                        {"accountId": "bot", "displayName": "Automation", "active": true, "accountType": "app"},
+                        {"accountId": "client", "displayName": "Customer", "active": true, "accountType": "customer"}
+                    ]),
+                    "5" => json!([
+                        person("alex", "alex"),
+                        person("dup-1", "Dup Name"),
+                        person("dup-2", "Dup Name")
+                    ]),
+                    _ => json!([]),
+                };
+                reply(200, users)
+            }
+            ("POST", "/rest/api/3/issue/EX-1/comment") => {
+                bodies
+                    .lock()
+                    .unwrap()
+                    .push(payload.unwrap()["body"].clone());
+                reply(201, json!({"id": "9"}))
+            }
+            other => panic!("unexpected people request: {other:?}"),
+        })
+    }));
+
+    let people = client.call("users", &Value::Null).unwrap();
+    let names: Vec<_> = people
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alex", "Alex Smith", "Dup Name", "Dup Name", "Sam"]);
+    assert_eq!(people[1]["id"], "alex-smith");
+    assert_eq!(client.call("users", &Value::Null).unwrap(), people);
+    assert_eq!(pages.load(Ordering::Relaxed), 3);
+
+    let text = "Hi @Alex Smith, ask @Sam or @Alexander.\nMail a@b.example to @Dup Name.";
+    client
+        .call("comment", &json!({"key": "EX-1", "text": text}))
+        .unwrap();
+    let chosen = json!([{"id": "dup-2", "name": "Dup Name"}]);
+    let choice = json!({"key": "EX-1", "text": "@Dup Name", "mentions": chosen});
+    client.call("comment", &choice).unwrap();
+
+    let mention =
+        |id: &str, name: &str| json!({"type": "mention", "attrs": {"id": id, "text": name}});
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let posted = posted.lock().unwrap();
+    assert_eq!(
+        posted[0]["content"],
+        json!([
+            {"type": "paragraph", "content": [
+                text("Hi "), mention("alex-smith", "@Alex Smith"), text(", ask "),
+                mention("sam", "@Sam"), text(" or @Alexander.")
+            ]},
+            {"type": "paragraph", "content": [text("Mail a@b.example to @Dup Name.")]}
+        ])
+    );
+    assert_eq!(
+        posted[1]["content"][0]["content"],
+        json!([mention("dup-2", "@Dup Name")])
+    );
 }
