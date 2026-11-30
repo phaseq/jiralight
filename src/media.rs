@@ -1,3 +1,4 @@
+use crate::download::CachedItem;
 use crate::{is_uuid, Client};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -44,31 +45,36 @@ impl Run {
     }
 }
 
+/// Maps the media IDs of inline images to attachment IDs. Jira only reveals an
+/// attachment's media ID in the redirect of its download, so each unknown attachment
+/// costs one request. Known media IDs are cached on disk for a day.
 pub(crate) fn resolve(client: &Client, plan: &Value) -> Value {
     let ids: HashSet<_> = strings(&plan["ids"]).filter(|id| is_uuid(id)).collect();
-    let attachments: Vec<_> = strings(&plan["attachments"]).collect();
-    if ids.is_empty() || attachments.is_empty() {
-        return json!({});
+    let attachments: Vec<_> = strings(&plan["attachments"])
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    let mut resolved = serde_json::Map::new();
+    let mut unknown = Vec::new();
+    for &id in &attachments {
+        match client.read_cached(id, CachedItem::MediaId) {
+            Some(media) => {
+                let media = String::from_utf8_lossy(&media).into_owned();
+                if ids.contains(media.as_str()) {
+                    resolved.insert(media, json!(id));
+                }
+            }
+            None => unknown.push(id),
+        }
     }
-    // A redirect is metadata only. Never fetch the redirected URL.
     // Probe at most four attachments at a time with the shared HTTP agent.
     std::thread::scope(|scope| {
-        let mut resolved = serde_json::Map::new();
-        for batch in attachments.chunks(4) {
+        for batch in unknown.chunks(4) {
+            if resolved.len() == ids.len() {
+                break;
+            }
             let probes: Vec<_> = batch
                 .iter()
-                .map(|&id| {
-                    scope.spawn(move || {
-                        let response = client.attachment(id, false, true).ok()?;
-                        if !response.status().is_redirection() {
-                            return None;
-                        }
-                        let location = response.headers().get("location")?.to_str().ok()?;
-                        let url: Uri = location.parse().ok()?;
-                        let media_id = url.path().split('/').find(|segment| is_uuid(segment))?;
-                        Some((media_id.to_owned(), id))
-                    })
-                })
+                .map(|&id| scope.spawn(move || Some((media_id(client, id)?, id))))
                 .collect();
             for probe in probes {
                 if let Ok(Some((media_id, id))) = probe.join() {
@@ -77,12 +83,23 @@ pub(crate) fn resolve(client: &Client, plan: &Value) -> Value {
                     }
                 }
             }
-            if resolved.len() == ids.len() {
-                break;
-            }
         }
-        Value::Object(resolved)
-    })
+    });
+    Value::Object(resolved)
+}
+
+/// Looks up an attachment's media ID with one request and caches it on disk.
+/// A redirect is metadata only. Never fetch the redirected URL.
+fn media_id(client: &Client, id: &str) -> Option<String> {
+    let response = client.attachment(id, false, true).ok()?;
+    if !response.status().is_redirection() {
+        return None;
+    }
+    let location = response.headers().get("location")?.to_str().ok()?;
+    let url: Uri = location.parse().ok()?;
+    let media_id = url.path().split('/').find(|segment| is_uuid(segment))?;
+    client.write_cached(id, CachedItem::MediaId, media_id.as_bytes());
+    Some(media_id.to_owned())
 }
 
 fn strings(value: &Value) -> impl Iterator<Item = &str> {

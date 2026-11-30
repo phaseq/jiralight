@@ -17,6 +17,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private var worklogTicket = UUID()
     private let workflowQueue = DispatchQueue(label: "Jira workflow lookup", qos: .utility)
     private let peopleQueue = DispatchQueue(label: "Jira people", qos: .utility)
+    private let prefetchQueue = DispatchQueue(label: "Jira issue prefetch", qos: .utility)
     /// Names offered for mentions. Loaded once per connection.
     private var people: [String] = []
     private var peopleStatus = "Loading people to mention…"
@@ -404,6 +405,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         loadingBoard = true
         updateActions()
         setNotice("Loading issues…")
+        prefetchDetails(sprint: id)
         request("issues", ["sprint": id]) { [weak self] result in
             guard let self, self.boardTicket == ticket else { return }
             self.loadingBoard = false
@@ -1117,6 +1119,16 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 self.today.toolTip = error.localizedDescription
             }
         }
+    }
+
+    /// Loads the details of the sprint's issues in the background, so opening one needs no
+    /// request. It starts together with the sprint's rows. When the rows are already known,
+    /// such as after an edit, it skips issues that are cached.
+    private func prefetchDetails(sprint: UInt64) {
+        var args: JSONObject = ["sprint": sprint]
+        let keys = allIssues.compactMap { $0["key"] as? String }
+        if !keys.isEmpty { args["keys"] = keys }
+        request("prefetch_details", args, on: prefetchQueue) { _ in }
     }
 
     private func workflowIssue(_ issue: JSONObject) -> JSONObject {

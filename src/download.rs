@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How long attachments opened in a viewer stay cached.
 const KEEP_OPENED_FILES: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Cache for attachments opened in a viewer, shared by all sessions for a Jira site.
-/// Attachment IDs are unique per site, so the site's host separates the caches.
+/// Cache for attachment files, shared by all sessions for a Jira site: files opened in
+/// a viewer, image previews, and media IDs. Attachments never change, so entries only
+/// expire. Attachment IDs are unique per site, so the site's host separates the caches.
 pub(crate) fn opened_files(host: &str) -> PathBuf {
     std::env::temp_dir()
         .join("JiraLight Attachments")
@@ -20,6 +21,16 @@ pub(crate) fn opened_files(host: &str) -> PathBuf {
 impl Drop for Client {
     fn drop(&mut self) {
         remove_expired(&self.files);
+        // Test clients each use their own cache folder.
+        #[cfg(test)]
+        if self
+            .files
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(crate::tests::TEST_CACHE))
+        {
+            let _ = fs::remove_dir_all(&self.files);
+        }
     }
 }
 
@@ -38,10 +49,9 @@ impl Client {
     /// Saves an attachment in the cache for a viewer, such as Quick Look, and returns its
     /// path. Files are reused for a day and deleted after that.
     pub(crate) fn attachment_file(&self, data: &Value) -> Result<Value> {
-        let id = string(data, "id")?;
+        let id = attachment_id(data)?;
         let name = safe_filename(data["name"].as_str().unwrap_or("Attachment"), id);
         remove_expired(&self.files);
-        // Jira rejects IDs that are not digits, so each attachment gets its own folder.
         let folder = self.files.join(id);
         let path = folder.join(name);
         if age(&path).is_none_or(|age| age >= KEEP_OPENED_FILES) {
@@ -50,6 +60,29 @@ impl Client {
             fs::rename(&scratch.0, &path).map_err(save_error)?;
         }
         Ok(json!(path))
+    }
+
+    /// Reads data cached for an attachment, such as its preview, if it is less than a day old.
+    pub(crate) fn read_cached(&self, id: &str, item: CachedItem) -> Option<Vec<u8>> {
+        let path = self.files.join(id).join(item.file());
+        age(&path).filter(|age| *age < KEEP_OPENED_FILES)?;
+        fs::read(path).ok()
+    }
+
+    /// Caches data for an attachment. Failures only cost a later download.
+    pub(crate) fn write_cached(&self, id: &str, item: CachedItem, data: &[u8]) {
+        let folder = self.files.join(id);
+        if fs::create_dir_all(&folder).is_err() {
+            return;
+        }
+        // Write a scratch file and rename it, so readers never see partial data.
+        let scratch = folder.join(format!(".{}-{}.partial", item.file(), std::process::id()));
+        if fs::write(&scratch, data).is_ok()
+            && fs::rename(&scratch, folder.join(item.file())).is_ok()
+        {
+            return;
+        }
+        let _ = fs::remove_file(scratch);
     }
 
     pub(crate) fn download_all(&self, data: &Value) -> Result<Value> {
@@ -128,6 +161,33 @@ impl Client {
         result.map_err(save_error)?;
         Ok(scratch)
     }
+}
+
+/// Data kept beside an attachment's opened file. The names start with a dot, which
+/// `safe_filename` never produces, so they cannot collide with an attachment's name.
+#[derive(Clone, Copy)]
+pub(crate) enum CachedItem {
+    Preview,
+    MediaId,
+}
+
+impl CachedItem {
+    fn file(self) -> &'static str {
+        match self {
+            CachedItem::Preview => ".preview",
+            CachedItem::MediaId => ".media-id",
+        }
+    }
+}
+
+/// The attachment ID in a request. Jira uses digits only, which also keeps the ID safe
+/// to use as a folder name.
+pub(crate) fn attachment_id(data: &Value) -> Result<&str> {
+    let id = string(data, "id")?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid Jira attachment ID.".into());
+    }
+    Ok(id)
 }
 
 /// Time since a file was saved, or None if it is missing.

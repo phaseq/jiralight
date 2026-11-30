@@ -9,11 +9,12 @@ An architecture decision record (ADR) is a short document about one significant 
 | [0001](0001-native-desktop-jira-client.md)   | Native desktop interfaces with a shared Rust Jira client              | Accepted |
 | [0002](0002-api-token-authentication.md)     | Authenticate with Atlassian API tokens in the system credential store | Accepted |
 | [0003](0003-minimal-dependencies.md)         | Keep the shared client's dependencies minimal                         | Accepted |
-| [0004](0004-caching.md)                      | Cache in memory for the session and keep viewer files for one day     | Accepted |
+| [0004](0004-caching.md)                      | Cache in memory for the session and keep viewer files for one day     | Partially superseded by [0009](0009-prefetch-sprint-details.md) |
 | [0005](0005-background-loading.md)           | Load ahead in the background in small parallel batches                | Accepted |
 | [0006](0006-comment-threads-and-mentions.md) | Show Jira comment threads and convert mentions in the shared client   | Accepted |
 | [0007](0007-daily-work-total.md)             | Count the daily work total from worklog entries                       | Accepted |
 | [0008](0008-changelog-field.md)              | Offer the Changelog wherever a transition shows it                    | Accepted |
+| [0009](0009-prefetch-sprint-details.md) | Prefetch the sprint's details and keep image previews on disk | Proposed |
 
 ## When to write an ADR
 

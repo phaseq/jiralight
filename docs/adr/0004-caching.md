@@ -1,6 +1,6 @@
 # 0004. Cache in memory for the session and keep viewer files for one day
 
-- **Status:** Accepted
+- **Status:** Accepted. Partially superseded by [0009](0009-prefetch-sprint-details.md) for image previews and cache size.
 - **Date:** 2026-11-30
 
 ## Context

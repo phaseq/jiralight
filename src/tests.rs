@@ -16,17 +16,26 @@ fn pairs<'a>(query: &[(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
     query.iter().copied().collect()
 }
 
+/// Folder name prefix of each test client's attachment cache.
+pub(super) const TEST_CACHE: &str = "jiralight-test-";
+
 const MEDIA_ID: &str = "1b9626e4-32a8-47b6-a662-4f4b15401f17";
 
+/// A client with its own attachment cache, removed when the client is dropped.
 fn mock_client() -> Client {
-    Client::new(Settings {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut client = Client::new(Settings {
         site: "https://example.atlassian.net/".into(),
         email: "example@example.test".into(),
         board: 42,
         cloud_id: String::new(),
         token: "fake-fixture-token".into(),
     })
-    .unwrap()
+    .unwrap();
+    let test = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let folder = format!("{TEST_CACHE}{}-{test}", std::process::id());
+    client.files = std::env::temp_dir().join(folder);
+    client
 }
 
 fn reply(status: u16, data: Value) -> Response<Body> {
@@ -54,12 +63,16 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
     let remaining = calls.clone();
     let mut client = mock_client();
     client.fixture = Some(Box::new(move |method, path, query, payload| {
-        let expected = calls
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected Jira request");
-        assert_eq!((method, path), expected);
+        // The sprint list and the field lookup run in parallel, so accept the next
+        // three expected requests in any order.
+        let mut queue = calls.lock().unwrap();
+        let position = queue
+            .iter()
+            .take(3)
+            .position(|expected| *expected == (method, path))
+            .unwrap_or_else(|| panic!("unexpected Jira request {method} {path}"));
+        queue.remove(position);
+        drop(queue);
         let query = pairs(query);
         let payload = payload.unwrap_or(Value::Null);
 
@@ -287,6 +300,7 @@ fn detail_returns_before_inline_media_probes_and_preserves_partial_comments() {
 #[test]
 fn restores_saved_sprint_when_it_has_closed() {
     let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields::default());
     client.fixture = Some(Box::new(|method, path, _, _| {
         assert_eq!(method, "GET");
         Ok(match path {
@@ -309,7 +323,7 @@ fn restores_saved_sprint_when_it_has_closed() {
 }
 
 #[test]
-fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
+fn refresh_clears_issues_while_board_loads_and_edits_keep_them() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -382,7 +396,8 @@ fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
     assert!(client.call("cached_detail", &args).unwrap().is_null());
     let latest = client.call("detail", &args).unwrap();
     assert_eq!(latest["comments"][0]["blocks"][0]["text"], "Comment 2");
-    assert_ne!(client.call("preview", &image).unwrap(), first_preview);
+    // An attachment never changes, so its preview stays on disk across Refresh.
+    assert_eq!(client.call("preview", &image).unwrap(), first_preview);
 }
 
 #[test]
@@ -911,4 +926,179 @@ fn changelog_is_shown_edited_and_offered_on_transitions() {
         {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Item"}]}]}
     ]}]});
     assert_eq!(plain_text(&formatted), ("Item".into(), true));
+}
+
+#[test]
+fn prefetch_caches_sprint_details_with_two_requests_and_no_images() {
+    let counts = std::sync::Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let seen = counts.clone();
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields::default());
+    let image = json!({"type": "doc", "version": 1, "content": [
+        {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": MEDIA_ID, "type": "file"}}]}
+    ]});
+    client.fixture = Some(Box::new(move |method, path, _, payload| {
+        *seen
+            .lock()
+            .unwrap()
+            .entry(format!("{method} {path}"))
+            .or_default() += 1;
+        let comment = |id: &str, body: &str| json!({"id": id, "body": body, "author": {"displayName": "Alex"}});
+        Ok(match (method, path) {
+            ("POST", "/rest/api/3/search/jql") => {
+                let request = payload.unwrap();
+                assert_eq!(request["jql"], "sprint = 7");
+                assert!(request["fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("comment")));
+                let issue = |key: &str, total: u64, comments: Value, extra: Value| {
+                    let mut fields =
+                        json!({"summary": key, "comment": {"total": total, "comments": comments}});
+                    fields
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(extra.as_object().unwrap().clone());
+                    json!({"key": key, "fields": fields})
+                };
+                reply(
+                    200,
+                    json!({"isLast": true, "issues": [
+                        issue("EX-1", 0, json!([]), json!({"description": image, "attachment": [
+                            {"id": "19", "filename": "figure.png", "mimeType": "image/png"}
+                        ]})),
+                        issue("EX-2", 2, json!([comment("10", "Question"), comment("11", "Answer")]), json!({})),
+                        // A partial embedded page: this issue loads its comments directly.
+                        issue("EX-3", 2, json!([comment("20", "First")]), json!({})),
+                        issue("EX-4", 1, json!([comment("30", "Other")]), json!({}))
+                    ]}),
+                )
+            }
+            ("POST", "/rest/api/3/comment/list") => {
+                // Jira rejects any other key in the body. Comment 11 answers comment 10.
+                let payload = payload.unwrap();
+                assert_eq!(
+                    payload.as_object().unwrap().keys().collect::<Vec<_>>(),
+                    ["ids"]
+                );
+                let ids = payload["ids"].clone();
+                let values: Vec<_> = ids
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| {
+                        let mut found = comment(&id.to_string(), "Text");
+                        if *id == 11 {
+                            found["parentId"] = json!(10);
+                        }
+                        found
+                    })
+                    .collect();
+                reply(200, json!({"isLast": true, "startAt": 0, "values": values}))
+            }
+            ("GET", "/rest/api/3/issue/EX-3/comment") => reply(
+                200,
+                json!({"total": 2, "comments": [
+                    comment("20", "First"), comment("21", "Second")
+                ]}),
+            ),
+            other => panic!("unexpected prefetch request: {other:?}"),
+        })
+    }));
+    let request = json!({"sprint": 7, "keys": ["EX-3", "EX-1", "EX-2"]});
+    assert_eq!(
+        client.call("prefetch_details", &request).unwrap(),
+        json!({"details": 3})
+    );
+    let count = |key: &str| counts.lock().unwrap().get(key).copied().unwrap_or(0);
+    assert_eq!(count("POST /rest/api/3/search/jql"), 1);
+    // The bulk request covers EX-2 only: EX-1 has no comments and EX-3 has a partial page.
+    assert_eq!(count("POST /rest/api/3/comment/list"), 1);
+    assert_eq!(count("GET /rest/api/3/issue/EX-3/comment"), 1);
+
+    // Opening a prefetched issue needs no request; the fixture has no issue route.
+    let threaded = client.call("detail", &json!({"key": "EX-2"})).unwrap();
+    assert_eq!(threaded["comments"][1]["reply"], true);
+    let partial = client.call("detail", &json!({"key": "EX-3"})).unwrap();
+    assert_eq!(partial["comments"].as_array().unwrap().len(), 2);
+    let pictured = client.call("detail", &json!({"key": "EX-1"})).unwrap();
+    assert_eq!(pictured["description"][0]["kind"], "pending_image");
+    assert!(client
+        .call("cached_detail", &json!({"key": "EX-4"}))
+        .unwrap()
+        .is_null());
+    // Images load only when an issue opens, never during the prefetch.
+    assert!(counts
+        .lock()
+        .unwrap()
+        .keys()
+        .all(|key| !key.contains("attachment")));
+
+    // Without keys, the whole sprint is loaded; cached issues are skipped.
+    client
+        .call("prefetch_details", &json!({"sprint": 7}))
+        .unwrap();
+    assert!(!client
+        .call("cached_detail", &json!({"key": "EX-4"}))
+        .unwrap()
+        .is_null());
+}
+
+#[test]
+fn opened_images_keep_their_previews_and_media_ids_on_disk() {
+    let previews = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = previews.clone();
+    let mut client = mock_client();
+    client.fixture = Some(Box::new(move |_, path, query, _| {
+        Ok(match path {
+            "/rest/api/3/attachment/content/19" => {
+                assert_eq!(pairs(query)["redirect"], "true");
+                Response::builder()
+                    .status(303)
+                    .header(
+                        "Location",
+                        format!("https://api.media.atlassian.com/file/{MEDIA_ID}/binary"),
+                    )
+                    .body(Body::builder().data(vec![]))
+                    .unwrap()
+            }
+            "/rest/api/3/attachment/thumbnail/19" => {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Response::builder()
+                    .header("Content-Type", "image/png")
+                    .body(Body::builder().data(b"figure".to_vec()))
+                    .unwrap()
+            }
+            other => panic!("unexpected image request: {other}"),
+        })
+    }));
+    let plan = json!({"ids": [MEDIA_ID], "attachments": ["19"]});
+    assert_eq!(
+        client.call("resolve_media", &plan).unwrap(),
+        json!({MEDIA_ID: "19"})
+    );
+    assert_eq!(
+        client.call("preview", &json!({"id": "19"})).unwrap(),
+        "ZmlndXJl"
+    );
+    assert_eq!(
+        client.call("preview", &json!({"id": "19"})).unwrap(),
+        "ZmlndXJl"
+    );
+    assert_eq!(previews.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // A new session reuses both from disk without any request.
+    let mut later = mock_client();
+    later.files = client.files.clone();
+    later.fixture = Some(Box::new(|method, path, _, _| {
+        panic!("unexpected request: {method} {path}")
+    }));
+    assert_eq!(
+        later.call("resolve_media", &plan).unwrap(),
+        json!({MEDIA_ID: "19"})
+    );
+    assert_eq!(
+        later.call("preview", &json!({"id": "19"})).unwrap(),
+        "ZmlndXJl"
+    );
 }

@@ -3,7 +3,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 const MAX_BYTES: usize = 12 * 1024 * 1024;
-const MAX_ENTRIES: usize = 64;
+// Room for every issue of a large sprint: a detail is typically 2–8 KB.
+const MAX_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 3 * 1024 * 1024;
 
 #[derive(Default)]
@@ -49,6 +50,19 @@ impl Cache {
         };
         let value = encoded.and_then(|source| serde_json::from_str(&source).ok());
         (value, generation)
+    }
+
+    /// Whether an entry exists, without marking it as recently used.
+    pub fn contains(&self, key: &str) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.entries.iter().any(|entry| entry.key == key))
+    }
+
+    /// Changes whenever the cache is cleared. Pass it to `insert` to drop results that
+    /// were requested before a clear.
+    pub fn generation(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.generation)
     }
 
     pub fn clear(&self) {

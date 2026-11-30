@@ -2,6 +2,7 @@ mod cache;
 mod download;
 mod media;
 mod people;
+mod prefetch;
 #[cfg(test)]
 mod tests;
 mod workflows;
@@ -165,9 +166,8 @@ impl Client {
             "download" => self.download(data),
             "attachment_file" => self.attachment_file(data),
             "download_all" => self.download_all(data),
-            "preview" => self.cached(format!("preview:{}", string(data, "id")?), || {
-                self.preview(data)
-            }),
+            "preview" => self.preview(data),
+            "prefetch_details" => self.prefetch_details(data),
             "resolve_media" => {
                 self.cached(format!("media:{data}"), || Ok(media::resolve(self, data)))
             }
@@ -340,6 +340,15 @@ impl Client {
     }
 
     fn sprints(&self, selected: Option<u64>) -> Result<Value> {
+        // The sprint's issues need the board's fields next, so look them up meanwhile.
+        // A failure here is reported by the request that needs the fields.
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.field_map().ok());
+            self.sprint_list(selected)
+        })
+    }
+
+    fn sprint_list(&self, selected: Option<u64>) -> Result<Value> {
         let path = format!("rest/agile/1.0/board/{}/sprint", self.board);
         let mut start = 0;
         let mut sprints = Vec::new();
@@ -434,14 +443,24 @@ impl Client {
             (issue, comments)
         });
         let ((issue, fields), comments) = (issue?, comments?);
-        let data = &issue["fields"];
+        Ok(self.compose_detail(key, &issue["fields"], &comments, &fields))
+    }
+
+    /// Builds the details the apps show from an issue's fields and its comment list.
+    fn compose_detail(
+        &self,
+        key: &str,
+        data: &Value,
+        comments: &[Value],
+        fields: &Fields,
+    ) -> Value {
         let attachments = data["attachment"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut images = media::Images::new(&self.site, attachments);
         let description = images.blocks(&data["description"]);
-        let comments: Vec<_> = threads(&comments)
+        let comments: Vec<_> = threads(comments)
             .into_iter()
             .map(|(comment, thread)| {
                 let author = &comment["author"];
@@ -455,7 +474,7 @@ impl Client {
             .collect();
         let priority = display(&data["priority"]);
         let changelog = plain_text(field(data, &fields.changelog));
-        Ok(json!({
+        json!({
             "key": key, "summary": data["summary"], "status": data["status"]["name"],
             "priority": priority,
             "url": format!("{}/browse/{key}", self.site),
@@ -480,31 +499,13 @@ impl Client {
                 ["Sprint", &display(field(data, &fields.sprint))],
                 ["Story Points", &display(field(data, &fields.points))]
             ]
-        }))
+        })
     }
 
     fn issue_fields(&self, path: &str) -> Result<(Value, Fields)> {
         let fields = self.field_map()?;
-        let mut columns = vec![
-            "summary",
-            "description",
-            "attachment",
-            "fixVersions",
-            "assignee",
-            "reporter",
-            "priority",
-            "status",
-        ];
-        for custom in [
-            &fields.sprint,
-            &fields.points,
-            &fields.customer,
-            &fields.merged,
-            &fields.changelog,
-        ] {
-            columns.extend(custom.as_deref());
-        }
-        let issue = self.json("GET", path, &[("fields", &columns.join(","))], None)?;
+        let columns = detail_columns(&fields).join(",");
+        let issue = self.json("GET", path, &[("fields", &columns)], None)?;
         Ok((issue, fields))
     }
 
@@ -787,8 +788,13 @@ impl Client {
         )
     }
 
+    /// Returns an image preview as base64. Previews are cached on disk for a day,
+    /// because an attachment's content never changes.
     fn preview(&self, data: &Value) -> Result<Value> {
-        let id = string(data, "id")?;
+        let id = download::attachment_id(data)?;
+        if let Some(bytes) = self.read_cached(id, download::CachedItem::Preview) {
+            return Ok(json!(STANDARD.encode(bytes)));
+        }
         let limit = 6 * 1024 * 1024;
         let mut response = self.attachment(id, true, false)?;
         if !response.status().is_success() {
@@ -810,6 +816,7 @@ impl Client {
             .limit(limit)
             .read_to_vec()
             .map_err(|_| "Image preview exceeds the download limit or could not be read.")?;
+        self.write_cached(id, download::CachedItem::Preview, &bytes);
         Ok(json!(STANDARD.encode(bytes)))
     }
 }
@@ -997,6 +1004,30 @@ fn uri_host(uri: &Uri) -> Option<String> {
     .then(|| host.to_ascii_lowercase())
 }
 
+/// The issue fields the details need.
+fn detail_columns(fields: &Fields) -> Vec<&str> {
+    let mut columns = vec![
+        "summary",
+        "description",
+        "attachment",
+        "fixVersions",
+        "assignee",
+        "reporter",
+        "priority",
+        "status",
+    ];
+    for custom in [
+        &fields.sprint,
+        &fields.points,
+        &fields.customer,
+        &fields.merged,
+        &fields.changelog,
+    ] {
+        columns.extend(custom.as_deref());
+    }
+    columns
+}
+
 fn field<'a>(data: &'a Value, id: &Option<String>) -> &'a Value {
     id.as_ref()
         .and_then(|id| data.get(id))
@@ -1036,14 +1067,17 @@ fn number(data: &Value, key: &str) -> Result<u64> {
 
 fn issue_key(data: &Value) -> Result<&str> {
     let key = string(data, "key")?;
-    if key.is_empty()
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !valid_issue_key(key) {
         return Err("Invalid Jira issue key.".into());
     }
     Ok(key)
+}
+
+fn valid_issue_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn valid_custom_id(id: &str) -> bool {

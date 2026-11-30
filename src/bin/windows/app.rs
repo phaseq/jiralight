@@ -148,6 +148,7 @@ enum Tag {
     OpenFile(String),
     People,
     Changelog(String),
+    Prefetch,
 }
 struct Completion {
     generation: u64,
@@ -222,6 +223,7 @@ struct App {
     workflow_worker: Option<mpsc::Sender<Job>>,
     worklog_worker: Option<mpsc::Sender<Job>>,
     people_worker: Option<mpsc::Sender<Job>>,
+    prefetch_worker: Option<mpsc::Sender<Job>>,
     /// Names offered for mentions. Loaded once per connection.
     people: Vec<String>,
     settings: Settings,
@@ -267,6 +269,7 @@ impl App {
             workflow_worker: None,
             worklog_worker: None,
             people_worker: None,
+            prefetch_worker: None,
             people: Vec::new(),
             settings: Settings::load(),
             view_filters: SprintFilters::default(),
@@ -470,6 +473,7 @@ impl App {
         self.workflow_worker = Some(worker(self.window, self.send_response.clone()));
         self.worklog_worker = Some(worker(self.window, self.send_response.clone()));
         self.people_worker = Some(worker(self.window, self.send_response.clone()));
+        self.prefetch_worker = Some(worker(self.window, self.send_response.clone()));
         if let Some(client) = self
             .settings
             .token()
@@ -559,6 +563,7 @@ impl App {
             Tag::Workflow(_) => &self.workflow_worker,
             Tag::Today(_) => &self.worklog_worker,
             Tag::People => &self.people_worker,
+            Tag::Prefetch => &self.prefetch_worker,
             _ => &self.worker,
         };
         if let (Some(client), Some(queue)) = (&self.client, queue) {
@@ -625,6 +630,7 @@ impl App {
         self.loading = true;
         self.update_actions();
         self.notice("Loading issues…");
+        self.prefetch_details(id);
         self.request("issues", json!({"sprint": id}), Tag::Issues(id));
     }
 
@@ -1083,7 +1089,7 @@ impl App {
                     .map(|person| value_str(&person["name"]).to_owned())
                     .collect();
             }
-            (Tag::People, Err(_)) => {}
+            (Tag::People, Err(_)) | (Tag::Prefetch, _) => {}
             (Tag::OpenFile(name), result) => match result {
                 Ok(path) => {
                     self.notice(&format!("Opened {name}."));
@@ -1327,6 +1333,22 @@ impl App {
             }
         }
         self.request("today_work", Value::Null, Tag::Today(self.today_ticket));
+    }
+
+    /// Loads the details of the sprint's issues in the background, so opening one needs no
+    /// request. It starts together with the sprint's rows. When the rows are already known,
+    /// such as after an edit, it skips issues that are cached.
+    fn prefetch_details(&self, sprint: u64) {
+        let mut args = json!({"sprint": sprint});
+        let keys: Vec<_> = self
+            .issues
+            .iter()
+            .filter_map(|issue| issue["key"].as_str())
+            .collect();
+        if !keys.is_empty() {
+            args["keys"] = json!(keys);
+        }
+        self.request("prefetch_details", args, Tag::Prefetch);
     }
 
     fn prefetch_workflows(&mut self) {
