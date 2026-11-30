@@ -77,7 +77,7 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
             "/rest/software/1.0/board/42/sprint/7/issue" => {
                 assert_eq!(
                     query.get("fields").unwrap(),
-                    "summary,status,assignee,customfield_8"
+                    "summary,status,assignee,priority,customfield_8"
                 );
                 if let Some(token) = query.get("nextPageToken") {
                     assert_eq!(token, "second/+page");
@@ -90,7 +90,7 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
                         200,
                         json!({"issues": [{"key": "EX-1", "fields": {
                         "summary": "Deliver a change", "assignee": {"displayName": "Alex", "accountId": "fixture-user"},
-                        "status": {"name": "In progress"}, "customfield_8": 3
+                        "status": {"name": "In progress"}, "priority": {"name": "High"}, "customfield_8": 3
                     }}], "nextPageToken": "second/+page"}),
                     )
                 }
@@ -132,6 +132,7 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
     let issues = client.call("issues", &json!({"sprint": 7})).unwrap();
     assert_eq!(issues["issues"][0]["points"], 3);
     assert_eq!(issues["issues"][0]["assignee_id"], "fixture-user");
+    assert_eq!(issues["issues"][0]["priority"], "High");
     assert_eq!(issues["issues"][1]["key"], "EX-2");
     let issue = json!({"key": "EX-1", "status_id": "10"});
     assert!(client.call("transition_options", &issue).unwrap().is_null());
@@ -291,7 +292,7 @@ fn restores_saved_sprint_when_it_has_closed() {
 }
 
 #[test]
-fn revisiting_details_uses_cache_and_refresh_reloads_comments() {
+fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -302,37 +303,62 @@ fn revisiting_details_uses_cache_and_refresh_reloads_comments() {
     });
     let requests = Arc::new(AtomicUsize::new(0));
     let calls = requests.clone();
-    client.fixture = Some(Box::new(move |method, url, _| {
-        assert_eq!(url.path(), "/rest/api/3/issue/EX-1");
-        if method == "PUT" {
-            return Ok(reply(204, Value::Null));
+    let previews = AtomicUsize::new(0);
+    client.fixture = Some(Box::new(move |method, url, _| match (method, url.path()) {
+        ("GET", "/rest/agile/1.0/board/42/sprint") => {
+            Ok(reply(200, json!({"values": [], "isLast": true})))
         }
-        let count = calls.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(reply(
-            200,
-            json!({"fields": {
-                "summary": "Example",
-                "comment": {"startAt": 0, "total": 1, "comments": [
-                    {"body": format!("Comment {count}"), "author": {"displayName": "Alex"}}
-                ]}
-            }}),
-        ))
+        ("PUT", "/rest/api/3/issue/EX-1") => Ok(reply(204, Value::Null)),
+        ("GET", "/rest/api/3/attachment/thumbnail/53") => {
+            let count = previews.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Response::builder()
+                .header("Content-Type", "image/png")
+                .body(Body::builder().data(format!("preview {count}").into_bytes()))
+                .unwrap())
+        }
+        ("GET", "/rest/api/3/issue/EX-1") => {
+            let count = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(reply(
+                200,
+                json!({"fields": {
+                "summary": "Example", "status": {"name": "Todo"},
+                "priority": {"name": "High"}, "customfield_8": 1,
+                    "comment": {"startAt": 0, "total": 1, "comments": [
+                        {"body": format!("Comment {count}"), "author": {"displayName": "Alex"}}
+                    ]}
+                }}),
+            ))
+        }
+        other => panic!("unexpected cache fixture request: {other:?}"),
     }));
     let args = json!({"key": "EX-1"});
+    let image = json!({"id": "53"});
     assert!(client.call("cached_detail", &args).unwrap().is_null());
     let first = client.call("detail", &args).unwrap();
-    assert_eq!(client.call("cached_detail", &args).unwrap(), first);
+    assert_eq!(first["priority"], "High");
+    assert_eq!(first["fields"][4], json!(["Priority", "High"]));
+    let first_preview = client.call("preview", &image).unwrap();
+    client.call("sprints", &Value::Null).unwrap();
     assert_eq!(client.call("detail", &args).unwrap(), first);
-    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert_eq!(client.call("preview", &image).unwrap(), first_preview);
 
-    let latest = client
-        .call("detail", &json!({"key": "EX-1", "refresh": true}))
-        .unwrap();
-    assert_eq!(latest["comments"][0]["blocks"][0]["text"], "Comment 2");
     client
         .call("points", &json!({"key": "EX-1", "value": "3"}))
         .unwrap();
+    let board = json!({"key": "EX-1", "status": "Dev", "priority": "Low", "points": 3});
+    let displayed = client.call("cached_detail", &board).unwrap();
+    assert_eq!(displayed["status"], "Dev");
+    assert_eq!(displayed["priority"], "Low");
+    assert_eq!(displayed["fields"][4], json!(["Priority", "Low"]));
+    assert_eq!(displayed["fields"][7], json!(["Story Points", "3"]));
+    assert_eq!(displayed["comments"], first["comments"]);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+    client.call("clear_cache", &Value::Null).unwrap();
     assert!(client.call("cached_detail", &args).unwrap().is_null());
+    let latest = client.call("detail", &args).unwrap();
+    assert_eq!(latest["comments"][0]["blocks"][0]["text"], "Comment 2");
+    assert_ne!(client.call("preview", &image).unwrap(), first_preview);
 }
 
 #[test]

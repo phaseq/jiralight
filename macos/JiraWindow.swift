@@ -2,11 +2,12 @@ import AppKit
 import ImageIO
 
 final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
+    private let window = JiraMainWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
     private let table = NSTableView()
-    private let split = NSSplitView()
+    private let split = IssueSplitView()
+    private let issuePane = NSView()
     private let sprint = NSPopUpButton()
     private let assignee = NSPopUpButton()
     private let notice = NSTextField(labelWithString: "")
@@ -65,19 +66,11 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         window.minSize = NSSize(width: 825, height: 465)
         window.center()
         window.makeKeyAndOrderFront(nil)
-        window.contentView?.layoutSubtreeIfNeeded()
-        if split.arrangedSubviews.first?.frame.width ?? 0 <= 490 {
-            split.setPosition(split.bounds.width * 0.58, ofDividerAt: 0)
-        }
-        if #available(macOS 14.0, *) {
-            NSApp.activate()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        NSApp.activate()
         if let token = settings.token(),
            let saved = try? JiraConnection(settings: settings, token: token) {
             connection = saved
-            reloadSprints()
+            loadSprints()
         } else {
             showSettings()
         }
@@ -113,24 +106,17 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private func layout() {
         let root = NSView()
         window.contentView = root
-        split.isVertical = true
-        split.dividerStyle = .thin
-        split.autosaveName = "JiraLightSplit"
-        split.translatesAutoresizingMaskIntoConstraints = false
+        split.frame = root.bounds
+        split.autoresizingMask = [.width, .height]
         root.addSubview(split)
-        NSLayoutConstraint.activate([
-            split.topAnchor.constraint(equalTo: root.topAnchor),
-            split.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            split.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            split.bottomAnchor.constraint(equalTo: root.bottomAnchor)
-        ])
 
-        let board = NSView(frame: NSRect(x: 0, y: 0, width: 650, height: 720))
-        let issuePane = NSView(frame: NSRect(x: 650, y: 0, width: 470, height: 720))
+        let board = NSView(frame: split.bounds)
         split.addArrangedSubview(board)
-        split.addArrangedSubview(issuePane)
-        board.widthAnchor.constraint(greaterThanOrEqualToConstant: 470).isActive = true
-        issuePane.widthAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
+        window.closeIssue = { [weak self] in
+            guard let self, self.selectedKey != nil else { return false }
+            self.closeIssue()
+            return true
+        }
 
         sprint.target = self
         sprint.action = #selector(selectSprint)
@@ -154,7 +140,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         points = button("Story Points…", #selector(changePoints))
         work = button("Log Work…", #selector(logWork))
         live = button("Open in Jira", #selector(openJira))
-        let actions = horizontal([status, points, work, live])
+        let actions = horizontal([status, points, work])
 
         let columns: [(String, String, CGFloat, CGFloat)] = [
             ("key", "Issue", 95, 78), ("summary", "Summary", 255, 115),
@@ -223,8 +209,21 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         let fitHeight = document.heightAnchor.constraint(equalTo: detail.heightAnchor)
         fitHeight.priority = .defaultHigh
         fitHeight.isActive = true
-        pin(detailScroll, to: issuePane, inset: 0)
-        resetDetail("Select an issue to see its details.")
+        let close = button("Close Details", #selector(closeIssue))
+        let detailActions = horizontal([NSView(), live, close])
+        detailActions.translatesAutoresizingMaskIntoConstraints = false
+        detailScroll.translatesAutoresizingMaskIntoConstraints = false
+        issuePane.addSubview(detailActions)
+        issuePane.addSubview(detailScroll)
+        NSLayoutConstraint.activate([
+            detailActions.topAnchor.constraint(equalTo: issuePane.topAnchor, constant: 8),
+            detailActions.leadingAnchor.constraint(equalTo: issuePane.leadingAnchor, constant: 18),
+            detailActions.trailingAnchor.constraint(equalTo: issuePane.trailingAnchor, constant: -18),
+            detailScroll.topAnchor.constraint(equalTo: detailActions.bottomAnchor, constant: 2),
+            detailScroll.leadingAnchor.constraint(equalTo: issuePane.leadingAnchor),
+            detailScroll.trailingAnchor.constraint(equalTo: issuePane.trailingAnchor),
+            detailScroll.bottomAnchor.constraint(equalTo: issuePane.bottomAnchor)
+        ])
         updateActions()
     }
 
@@ -297,12 +296,21 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             sprint.removeAllItems()
             loadedSprint = nil
             clearIssues()
-            reloadSprints()
+            loadSprints()
         } catch { showError(error) }
     }
 
     @objc private func reloadSprints() {
-        guard connection != nil, !editingIssue, !loadingBoard else { return }
+        guard let connection, !editingIssue, !loadingBoard else { return }
+        detailTicket = UUID()
+        detailRequest?.cancel()
+        mediaRequest?.cancel()
+        previews.cancelAllOperations()
+        _ = try? connection.run("clear_cache")
+        loadSprints()
+    }
+
+    private func loadSprints() {
         refreshToday()
         let ticket = UUID()
         boardTicket = ticket
@@ -381,7 +389,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 self.populateAssignees()
                 self.applyFilter()
                 self.prefetchWorkflows()
-                if self.selectedKey != nil { self.loadDetail(refresh: true) }
+                if self.selectedKey != nil { self.loadDetail() }
             case .failure(let error):
                 self.setNotice(error.localizedDescription)
             }
@@ -448,7 +456,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             pendingState = nil
             detailTicket = UUID()
             detailRequest?.cancel()
-            resetDetail("Select an issue to see its details.")
+            resetDetail()
         }
         updatingTable = false
         setNotice(visibleIssues.isEmpty ? "No issues match this view." : "\(visibleIssues.count) of \(allIssues.count) issues")
@@ -490,6 +498,11 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         loadDetail()
     }
 
+    @objc private func closeIssue() {
+        table.deselectAll(nil)
+        window.makeFirstResponder(table)
+    }
+
     private var selectedIssue: JSONObject? {
         visibleIssues.indices.contains(table.selectedRow) ? visibleIssues[table.selectedRow] : nil
     }
@@ -497,6 +510,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
 
     private func updateActions() {
         let selected = selectedKey != nil
+        split.setIssuePane(issuePane, visible: selected)
         let canEdit = selected && !editingIssue && !loadingBoard
         sprint.isEnabled = !sprints.isEmpty && !editingIssue && !loadingBoard
         assignee.isEnabled = !allIssues.isEmpty || viewFilters.assignee != nil
@@ -507,26 +521,23 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         live.isEnabled = selected
     }
 
-    private func loadDetail(refresh: Bool = false) {
+    private func loadDetail() {
         let ticket = UUID()
         detailTicket = ticket
         detailRequest?.cancel()
-        guard let key = selectedKey, let connection else {
-            resetDetail("Select an issue to see its details.")
+        guard let issue = selectedIssue, let key = issue["key"] as? String, let connection else {
+            resetDetail()
             return
         }
-        if !refresh, let cached = (try? connection.run("cached_detail", ["key": key])) as? JSONObject {
+        if let cached = (try? connection.run("cached_detail", issue)) as? JSONObject {
             showDetail(cached, ticket: ticket)
             return
         }
         resetDetail()
-        if let summary = selectedIssue?["summary"] as? String {
-            detailText(key, color: .secondaryLabelColor)
-            detailText(summary, style: .systemFont(ofSize: 21, weight: .semibold))
-        }
+        showIssueHeader(issue)
         detailText("Loading issue details…", color: .secondaryLabelColor)
         let fetch = DispatchWorkItem { [weak self] in
-            let result = Result { try connection.run("detail", ["key": key, "refresh": refresh]) }
+            let result = Result { try connection.run("detail", ["key": key]) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.detailTicket == ticket, self.connection === connection else { return }
                 switch result {
@@ -622,20 +633,22 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         return group
     }
 
-    private func showDetail(_ issue: JSONObject, ticket: UUID) {
-        resetDetail()
+    private func showIssueHeader(_ issue: JSONObject) {
         let key = issue["key"] as? String ?? ""
         let state = issue["status"] as? String ?? ""
-        let fields = issue["fields"] as? [[String]] ?? []
-        let priority = fields.first { $0.count == 2 && $0[0] == "Priority" }?.last ?? ""
+        let priority = issue["priority"] as? String ?? ""
         let eyebrow = [key, state, priority.isEmpty ? "" : "\(priority) priority"].filter { !$0.isEmpty }
         detailText(eyebrow.joined(separator: "  ·  "), style: .systemFont(ofSize: 12, weight: .medium),
                    color: .secondaryLabelColor)
         detailText(issue["summary"] as? String ?? "", style: .systemFont(ofSize: 22, weight: .semibold))
+    }
 
+    private func showDetail(_ issue: JSONObject, ticket: UUID) {
+        resetDetail()
+        showIssueHeader(issue)
         title("Description")
         showBlocks(issue["description"] as? [JSONObject] ?? [], empty: "No description.", ticket: ticket)
-        showFields(fields)
+        showFields(issue["fields"] as? [[String]] ?? [])
         showAttachments(issue["attachments"] as? [JSONObject] ?? [])
 
         let comments = issue["comments"] as? [JSONObject] ?? []
@@ -1112,6 +1125,107 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         alert.informativeText = error.localizedDescription
         alert.alertStyle = .warning
         alert.runModal()
+    }
+}
+
+private final class JiraMainWindow: NSWindow {
+    var closeIssue: (() -> Bool)?
+
+    override func cancelOperation(_ sender: Any?) {
+        if closeIssue?() != true { super.cancelOperation(sender) }
+    }
+}
+
+private final class IssueSplitView: NSSplitView, NSSplitViewDelegate {
+    private var listShare: CGFloat = 0.5
+    private var settingFrames = false
+
+    init() {
+        super.init(frame: .zero)
+        isVertical = true
+        dividerStyle = .thin
+        delegate = self
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setIssuePane(_ pane: NSView, visible: Bool) {
+        guard visible != (pane.superview === self) else { return }
+        settingFrames = true
+        if visible {
+            addArrangedSubview(pane)
+        } else {
+            removeArrangedSubview(pane)
+            pane.removeFromSuperview()
+        }
+        settingFrames = false
+        resizePanes()
+    }
+
+    // Only the divider and the window size can change the pane widths.
+    private var maxListWidth: CGFloat { max(0, floor(bounds.width / 2 - dividerThickness)) }
+    private var minListWidth: CGFloat { min(366, maxListWidth) }
+
+    private func constrainedPosition(_ position: CGFloat) -> CGFloat {
+        min(max(position, minListWidth), maxListWidth)
+    }
+
+    override func minPossiblePositionOfDivider(at dividerIndex: Int) -> CGFloat {
+        guard arrangedSubviews.count == 2, dividerIndex == 0 else {
+            return super.minPossiblePositionOfDivider(at: dividerIndex)
+        }
+        return minListWidth
+    }
+
+    override func maxPossiblePositionOfDivider(at dividerIndex: Int) -> CGFloat {
+        guard arrangedSubviews.count == 2, dividerIndex == 0 else {
+            return super.maxPossiblePositionOfDivider(at: dividerIndex)
+        }
+        return maxListWidth
+    }
+
+    override func setPosition(_ position: CGFloat, ofDividerAt dividerIndex: Int) {
+        guard arrangedSubviews.count == 2, dividerIndex == 0 else {
+            super.setPosition(position, ofDividerAt: dividerIndex)
+            return
+        }
+        guard bounds.width > 0 else { return }
+        listShare = (constrainedPosition(position) + dividerThickness) / bounds.width
+        resizePanes()
+        needsDisplay = true
+    }
+
+    private func resizePanes() {
+        guard !settingFrames, let list = arrangedSubviews.first else { return }
+        settingFrames = true
+        defer { settingFrames = false }
+        let area = bounds
+        guard arrangedSubviews.count == 2 else {
+            list.frame = area
+            return
+        }
+        let width = constrainedPosition((area.width * listShare - dividerThickness).rounded())
+        list.frame = NSRect(x: area.minX, y: area.minY, width: width, height: area.height)
+        let detailsX = width + dividerThickness
+        arrangedSubviews[1].frame = NSRect(x: area.minX + detailsX, y: area.minY,
+                                          width: max(0, area.width - detailsX), height: area.height)
+    }
+
+    func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+        resizePanes()
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat,
+                   ofSubviewAt dividerIndex: Int) -> CGFloat {
+        constrainedPosition(proposedPosition)
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard !settingFrames, arrangedSubviews.count == 2, bounds.width > 0 else { return }
+        let width = arrangedSubviews[0].frame.width
+        let constrained = constrainedPosition(width)
+        listShare = min(0.5, (constrained + dividerThickness) / bounds.width)
+        if width != constrained { resizePanes() }
     }
 }
 

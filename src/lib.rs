@@ -108,25 +108,21 @@ impl Client {
 
     pub fn call(&self, command: &str, data: &Value) -> Result<Value> {
         match command {
-            "sprints" => {
-                let sprints = self.sprints(data["selected"].as_u64().filter(|id| *id != 0))?;
-                self.cache.invalidate_details();
+            "sprints" => self.sprints(data["selected"].as_u64().filter(|id| *id != 0)),
+            "clear_cache" => {
+                self.cache.clear();
                 self.workflows.clear_errors();
-                Ok(sprints)
+                Ok(Value::Null)
             }
             "issues" => self.issues(number(data, "sprint")?),
-            "cached_detail" => Ok(self
-                .cache
-                .get(&format!("issue:{}", issue_key(data)?))
-                .unwrap_or_default()),
+            "cached_detail" => {
+                let key = issue_key(data)?;
+                let (detail, _) = self.cache.lookup(&format!("issue:{key}"));
+                Ok(with_board_fields(detail.unwrap_or_default(), data))
+            }
             "detail" => {
                 let key = issue_key(data)?;
-                self.cached(
-                    format!("issue:{key}"),
-                    Duration::from_secs(120),
-                    data["refresh"] == true,
-                    || self.detail(key),
-                )
+                self.cached(format!("issue:{key}"), || self.detail(key))
             }
             "transition_options" => self.workflows.options(data),
             "prefetch_transitions" => self.workflows.prefetch(self, data),
@@ -146,41 +142,27 @@ impl Client {
                 if command == "worklog" {
                     self.worklogs.record(key);
                 }
-                self.cache.remove(&format!("issue:{key}"));
                 Ok(saved)
             }
             "download" => self.download(data),
             "download_all" => self.download_all(data),
-            "preview" => self.cached(
-                format!("preview:{}", string(data, "id")?),
-                Duration::from_secs(300),
-                false,
-                || self.preview(data),
-            ),
-            "resolve_media" => self.cached(
-                format!("media:{data}"),
-                Duration::from_secs(120),
-                false,
-                || Ok(media::resolve(self, data)),
-            ),
+            "preview" => self.cached(format!("preview:{}", string(data, "id")?), || {
+                self.preview(data)
+            }),
+            "resolve_media" => {
+                self.cached(format!("media:{data}"), || Ok(media::resolve(self, data)))
+            }
             _ => Err("Unknown Jira operation.".into()),
         }
     }
 
-    fn cached(
-        &self,
-        key: String,
-        ttl: Duration,
-        refresh: bool,
-        load: impl FnOnce() -> Result<Value>,
-    ) -> Result<Value> {
-        if refresh {
-            self.cache.remove(&key);
-        } else if let Some(value) = self.cache.get(&key) {
+    fn cached(&self, key: String, load: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let (cached, generation) = self.cache.lookup(&key);
+        if let Some(value) = cached {
             return Ok(value);
         }
         let value = load()?;
-        self.cache.insert(key, &value, ttl);
+        self.cache.insert(key, &value, generation);
         Ok(value)
     }
 
@@ -381,7 +363,7 @@ impl Client {
 
     fn issues(&self, sprint: u64) -> Result<Value> {
         let fields = self.field_map()?;
-        let mut columns = vec!["summary", "status", "assignee"];
+        let mut columns = vec!["summary", "status", "assignee", "priority"];
         columns.extend(fields.points.as_deref());
         let columns = columns.join(",");
         let path = format!(
@@ -405,6 +387,7 @@ impl Client {
                     "key": issue["key"], "summary": data["summary"], "status": data["status"]["name"],
                     "assignee": data["assignee"]["displayName"], "assignee_id": data["assignee"]["accountId"],
                     "status_id": data["status"]["id"],
+                    "priority": data["priority"]["name"],
                     "points": field(data, &fields.points)
                 }));
             }
@@ -462,8 +445,10 @@ impl Client {
                 })
             })
             .collect();
+        let priority = display(&data["priority"]);
         Ok(json!({
             "key": key, "summary": data["summary"], "status": data["status"]["name"],
+            "priority": priority,
             "url": self.site.join(&format!("browse/{key}")).map_err(|e| e.to_string())?.as_str(),
             "description": description,
             "comments": comments,
@@ -476,7 +461,7 @@ impl Client {
                 ["Merged to", &display(field(data, &fields.merged))],
                 ["Assignee", &display(&data["assignee"])],
                 ["Reporter", &display(&data["reporter"])],
-                ["Priority", &display(&data["priority"])],
+                ["Priority", &priority],
                 ["Customer", &display(field(data, &fields.customer))],
                 ["Sprint", &display(field(data, &fields.sprint))],
                 ["Story Points", &display(field(data, &fields.points))]
@@ -724,6 +709,32 @@ impl Client {
             .map_err(|_| "Image preview exceeds the download limit or could not be read.")?;
         Ok(json!(STANDARD.encode(bytes)))
     }
+}
+
+// Sprint rows carry the metadata Jira just confirmed after a board edit.
+fn with_board_fields(mut detail: Value, row: &Value) -> Value {
+    if !detail.is_object() {
+        return detail;
+    }
+    for key in ["summary", "status", "priority"] {
+        if let Some(value) = row.get(key).filter(|value| value.is_string()) {
+            detail[key] = value.clone();
+        }
+    }
+    if let Some(fields) = detail["fields"].as_array_mut() {
+        for field in fields {
+            let key = match field[0].as_str() {
+                Some("Assignee") => "assignee",
+                Some("Priority") if row["priority"].is_string() => "priority",
+                Some("Story Points") => "points",
+                _ => continue,
+            };
+            if let Some(value) = row.get(key) {
+                field[1] = json!(display(value));
+            }
+        }
+    }
+    detail
 }
 
 fn api_error(mut response: Response<Body>) -> String {

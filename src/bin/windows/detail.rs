@@ -133,40 +133,41 @@ impl Pane {
         )
     }
 
-    pub fn reset(&mut self, message: &str) {
+    fn clear(&mut self) {
         self.lines.clear();
         self.links.clear();
-        self.lines.push(Line::Text(message.into(), false));
         self.scroll = 0;
     }
 
-    pub fn loading(&mut self, key: &str, summary: &str) {
-        self.reset(key);
-        self.lines.push(Line::Summary(summary.into()));
+    pub fn reset(&mut self, message: &str) {
+        self.clear();
+        self.line(message, false);
+    }
+
+    pub fn loading(&mut self, issue: &Value) {
+        self.clear();
+        self.header(issue);
         self.line("Loading issue details…", false);
     }
 
-    pub fn issue(&mut self, data: &Value) -> Vec<String> {
-        self.lines.clear();
-        self.links.clear();
-        self.scroll = 0;
-        let fields = array(&data["fields"]);
-        let priority = fields
-            .iter()
-            .find(|row| row[0] == "Priority")
-            .map(|row| text(&row[1]))
-            .unwrap_or("");
-        let state = format!("{}  ·  {}", text(&data["key"]), text(&data["status"]));
-        self.line(
-            if priority.is_empty() {
-                state
-            } else {
-                format!("{state}  ·  {priority} priority")
-            },
-            false,
-        );
+    fn header(&mut self, issue: &Value) {
+        let priority = text(&issue["priority"]);
+        let mut metadata = vec![text(&issue["key"]), text(&issue["status"])];
+        let priority_label;
+        if !priority.is_empty() {
+            priority_label = format!("{priority} priority");
+            metadata.push(&priority_label);
+        }
+        metadata.retain(|value| !value.is_empty());
+        self.line(metadata.join("  ·  "), false);
         self.lines
-            .push(Line::Summary(text(&data["summary"]).into()));
+            .push(Line::Summary(text(&issue["summary"]).into()));
+    }
+
+    pub fn issue(&mut self, data: &Value) -> Vec<String> {
+        self.clear();
+        self.header(data);
+        let fields = array(&data["fields"]);
         let mut previews = Vec::new();
         self.line("Description", true);
         self.blocks(&data["description"], "No description.", &mut previews);

@@ -1,12 +1,12 @@
 # JiraLight
 
-JiraLight is a native Jira Cloud sprint client. It uses AppKit on macOS, Win32 on Windows, and a shared Rust Jira client. The app fetches the sprint on startup and on refresh. When you select an issue, its details and comments appear as soon as Jira returns them. Inline image previews load in the background. Recent details expire after two minutes and previews after five minutes. The shared in-memory cache holds up to 12 MiB of payloads and evicts the least recently used entries when it reaches its limit. **Refresh** clears cached issue details and fetches the latest details for the selected issue.
+JiraLight is a native Jira Cloud sprint client. It uses AppKit on macOS, Win32 on Windows, and a shared Rust Jira client. The app fetches the sprint on startup and on refresh. When you select an issue, its details and comments appear as soon as Jira returns them. Inline image previews load in the background. The session cache holds up to 12 MiB of payloads and makes room for new entries by evicting the least recently used ones. Cache entries have no time limit. **Refresh** clears the cache and reloads the selected issue.
 
 The architecture and interaction decisions are documented in the [JiraLight ADR](docs/adr/0001-native-desktop-jira-client.md).
 
 ## Run
 
-- **macOS 13 or later.** Open `build/JiraLight.app`. To build for your Mac, install the Rust toolchain and Xcode or its command line tools, then run `./macos/build.sh`.
+- **Apple silicon with macOS 27 or later.** Open `build/JiraLight.app`. To build from source, install Rust for `aarch64-apple-darwin` and Xcode or command line tools with the macOS 27 SDK, then run `./macos/build.sh`.
 - **Windows 10 or later.** Run `build\JiraLight.exe` on x64 Windows. To build from source on Windows, install Rust with the MSVC toolchain and the C++ build tools, then run `cargo build --locked --release --bin jiralight`. The executable is in `target\release`.
 
 ## Connect to Jira
@@ -19,4 +19,4 @@ Jira permissions determine which issues and comments you can see and which edits
 
 ## Verify the Jira integration
 
-`cargo test --locked` exercises sprint pagination, field discovery, status transitions, story points, worklogs, cache eviction and expiry, bulk attachment downloads, rich text, and inline image mapping using fixture responses.
+`cargo test --locked` exercises sprint pagination, field discovery, status transitions, story points, worklogs, cache retention, memory limits, and manual refresh, bulk attachment downloads, rich text, and inline image mapping using fixture responses.

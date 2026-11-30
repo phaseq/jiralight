@@ -25,7 +25,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Downloads, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DONT_VERIFY,
 };
@@ -45,6 +45,7 @@ const WORK: u16 = 107;
 const LIVE: u16 = 108;
 const DOWNLOAD: u16 = 109;
 const DOWNLOAD_ALL: u16 = 111;
+const CLOSE_DETAILS: u16 = 112;
 const COLUMNS: [&str; 5] = ["key", "summary", "status", "assignee", "points"];
 
 pub fn run() {
@@ -95,7 +96,12 @@ pub fn run() {
             PostMessageW(window, START, 0, 0);
             let mut message: MSG = zeroed();
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-                if IsDialogMessageW(window, &message) == 0 {
+                if message.message == WM_KEYDOWN
+                    && message.wParam == VK_ESCAPE as WPARAM
+                    && message.hwnd == state.borrow().controls.list
+                {
+                    SendMessageW(window, WM_COMMAND, CLOSE_DETAILS as WPARAM, 0);
+                } else if IsDialogMessageW(window, &message) == 0 {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
@@ -184,6 +190,7 @@ struct Controls {
     attachments: HWND,
     download: HWND,
     download_all: HWND,
+    close_details: HWND,
     notice: HWND,
     today: HWND,
 }
@@ -335,6 +342,8 @@ impl App {
         self.controls.list = list;
         self.controls.download_all =
             control(window, "BUTTON", "Download All", WS_TABSTOP, DOWNLOAD_ALL);
+        self.controls.close_details =
+            control(window, "BUTTON", "Close Details", WS_TABSTOP, CLOSE_DETAILS);
         self.controls.detail = Pane::create(window, &self.pane);
         self.set_attachments(Vec::new());
         set_combo(self.controls.sprint, ["No sprint selected"].into_iter());
@@ -347,30 +356,27 @@ impl App {
         let c = &self.controls;
         let mut rect: RECT = zeroed();
         GetClientRect(self.window, &mut rect);
-        let left = (rect.right * 55 / 100).clamp(485, (rect.right - 300).max(485));
-        let right = (rect.right - left - 12).max(40);
+        let details_open = self.selected.is_some();
+        let left = if details_open {
+            (rect.right / 2 - 12).max(0)
+        } else {
+            rect.right
+        };
+        let right = (rect.right - left - 12).max(0);
         let height = rect.bottom;
-        let filters = [
-            (c.sprint, 12, 191),
-            (c.assignee, 211, 135),
-            (c.refresh, 354, 60),
-            (c.settings, 422, 69),
-        ];
-        for (handle, x, width) in filters {
-            let height = if handle == c.sprint || handle == c.assignee {
-                212
-            } else {
-                26
-            };
-            MoveWindow(handle, x, 12, width, height, 1);
-        }
-        for (handle, x, width) in [
-            (c.status, 12, 118),
-            (c.points, 138, 108),
-            (c.work, 254, 94),
-            (c.live, 356, 99),
+        let picker_width = (left - 182).clamp(80, 326);
+        let sprint_width = picker_width * 3 / 5;
+        let assignee_width = picker_width - sprint_width;
+        for (handle, x, y, width, control_height) in [
+            (c.sprint, 12, 12, sprint_width, 212),
+            (c.assignee, 20 + sprint_width, 12, assignee_width, 212),
+            (c.refresh, 28 + picker_width, 12, 60, 26),
+            (c.settings, 96 + picker_width, 12, 74, 26),
+            (c.status, 12, 46, 118, 26),
+            (c.points, 138, 46, 108, 26),
+            (c.work, 254, 46, 94, 26),
         ] {
-            MoveWindow(handle, x, 46, width, 26, 1);
+            MoveWindow(handle, x, y, width, control_height, 1);
         }
         MoveWindow(
             c.list,
@@ -386,11 +392,26 @@ impl App {
             1,
             (left - 410).max(124) as LPARAM,
         );
-        let picker = (right - 190).max(50);
-        MoveWindow(c.attachments, left, 12, picker, 212, 1);
-        MoveWindow(c.download, left + picker + 6, 12, 87, 26, 1);
-        MoveWindow(c.download_all, left + picker + 99, 12, 91, 26, 1);
-        MoveWindow(c.detail, left, 46, right, (height - 77).max(40), 1);
+        if details_open {
+            let picker = (right - 190).max(50);
+            MoveWindow(c.live, left + right - 206, 12, 98, 26, 1);
+            MoveWindow(c.close_details, left + right - 100, 12, 100, 26, 1);
+            MoveWindow(c.attachments, left, 46, picker, 212, 1);
+            MoveWindow(c.download, left + picker + 6, 46, 87, 26, 1);
+            MoveWindow(c.download_all, left + picker + 99, 46, 91, 26, 1);
+            MoveWindow(c.detail, left, 80, right, (height - 111).max(40), 1);
+        }
+        let visibility = if details_open { SW_SHOWNA } else { SW_HIDE };
+        for control in [
+            c.detail,
+            c.live,
+            c.close_details,
+            c.attachments,
+            c.download,
+            c.download_all,
+        ] {
+            ShowWindow(control, visibility);
+        }
         MoveWindow(
             c.notice,
             12,
@@ -445,7 +466,7 @@ impl App {
         self.can_edit_points = false;
         self.populate_assignees();
         self.filter();
-        self.refresh();
+        self.load_sprints();
     }
 
     fn configure(&mut self) {
@@ -517,9 +538,16 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        if self.client.is_none() || self.editing || self.loading {
+        let Some(client) = &self.client else { return };
+        if self.editing || self.loading {
             return;
         }
+        self.detail_ticket.fetch_add(1, Ordering::Relaxed);
+        let _ = client.call("clear_cache", &Value::Null);
+        self.load_sprints();
+    }
+
+    fn load_sprints(&mut self) {
         self.refresh_today(false);
         self.loading = true;
         self.update_actions();
@@ -713,38 +741,51 @@ impl App {
             self.prioritize_workflow(key);
         }
         self.selected = key;
-        self.load_detail(false);
+        self.load_detail();
         self.update_actions();
     }
 
-    fn load_detail(&mut self, refresh: bool) {
+    fn close_details(&mut self) {
+        if self.selected.is_none() {
+            return;
+        }
+        unsafe {
+            let clear = LVITEMW {
+                stateMask: LVIS_SELECTED,
+                ..zeroed()
+            };
+            SendMessageW(
+                self.controls.list,
+                LVM_SETITEMSTATE,
+                usize::MAX,
+                (&clear as *const LVITEMW) as LPARAM,
+            );
+            SetFocus(self.controls.list);
+        }
+        self.select_issue();
+    }
+
+    fn load_detail(&mut self) {
         self.detail_ticket.fetch_add(1, Ordering::Relaxed);
         self.set_attachments(Vec::new());
-        if let Some(key) = &self.selected {
-            let ticket = self.detail_ticket.load(Ordering::Relaxed);
-            if !refresh {
-                let cached = self
-                    .client
-                    .as_ref()
-                    .and_then(|client| client.call("cached_detail", &json!({"key": key})).ok());
-                if let Some(detail) = cached.filter(Value::is_object) {
-                    self.show_detail(&detail, ticket);
-                    return;
-                }
-            }
-            let summary = self
-                .issues
+        let issue = self.selected.as_deref().and_then(|key| {
+            self.issues
                 .iter()
                 .find(|issue| issue["key"].as_str() == Some(key))
-                .map(|issue| value_str(&issue["summary"]))
-                .unwrap_or_default();
-            self.pane.borrow_mut().loading(key, summary);
+        });
+        if let Some(issue) = issue {
+            let ticket = self.detail_ticket.load(Ordering::Relaxed);
+            if let Some(client) = &self.client {
+                if let Ok(detail) = client.call("cached_detail", issue) {
+                    if detail.is_object() {
+                        self.show_detail(&detail, ticket);
+                        return;
+                    }
+                }
+            }
+            self.pane.borrow_mut().loading(issue);
             self.redraw_detail();
-            self.request(
-                "detail",
-                json!({"key": key, "refresh": refresh}),
-                Tag::Detail(ticket),
-            );
+            self.request("detail", json!({"key": issue["key"]}), Tag::Detail(ticket));
         } else {
             self.reset_detail("Select an issue to see its details.");
         }
@@ -816,6 +857,7 @@ impl App {
             (LIVE, _) => self.open_jira(),
             (DOWNLOAD, _) => self.download(),
             (DOWNLOAD_ALL, _) => self.download_all(),
+            (CLOSE_DETAILS, _) => self.close_details(),
             _ => {}
         }
     }
@@ -864,7 +906,7 @@ impl App {
                         self.filter();
                         self.prefetch_workflows();
                         if self.selected.is_some() {
-                            self.load_detail(true);
+                            self.load_detail();
                         }
                     }
                     Err(error) => self.notice(&error),
@@ -1331,6 +1373,10 @@ impl App {
         let selected = self.selected.is_some();
         let ready = selected && !self.loading && !self.editing;
         unsafe {
+            let detail_visible = GetWindowLongW(c.detail, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            if detail_visible != selected {
+                self.layout();
+            }
             EnableWindow(
                 c.sprint,
                 (!self.sprints.is_empty() && !self.loading && !self.editing).into(),
