@@ -1,0 +1,492 @@
+use crate::{is_uuid, Client};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
+use url::Url;
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Block {
+    Text {
+        text: String,
+        style: &'static str,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<Run>,
+    },
+    Image {
+        id: String,
+        alt: String,
+    },
+    PendingImage {
+        id: String,
+        alt: String,
+    },
+    Rule,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize)]
+pub(crate) struct RunStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    bold: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    italic: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    code: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    strike: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Run {
+    text: String,
+    #[serde(flatten)]
+    style: RunStyle,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+pub(crate) fn resolve(client: &Client, plan: &Value) -> Value {
+    let ids: HashSet<_> = strings(&plan["ids"]).filter(|id| is_uuid(id)).collect();
+    let attachments: Vec<_> = strings(&plan["attachments"]).collect();
+    if ids.is_empty() || attachments.is_empty() {
+        return json!({});
+    }
+    // A redirect is metadata only. Never fetch the redirected URL.
+    // Probe at most four attachments at a time with the shared HTTP agent.
+    std::thread::scope(|scope| {
+        let mut resolved = serde_json::Map::new();
+        for batch in attachments.chunks(4) {
+            let probes: Vec<_> = batch
+                .iter()
+                .map(|&id| {
+                    scope.spawn(move || {
+                        let response = client.attachment(id, false, true).ok()?;
+                        if !response.status().is_redirection() {
+                            return None;
+                        }
+                        let location = response.headers().get("location")?.to_str().ok()?;
+                        let url = Url::parse(location).ok()?;
+                        Some((
+                            url.path_segments()?
+                                .find(|segment| is_uuid(segment))?
+                                .to_owned(),
+                            id,
+                        ))
+                    })
+                })
+                .collect();
+            for probe in probes {
+                if let Ok(Some((media_id, id))) = probe.join() {
+                    if ids.contains(media_id.as_str()) {
+                        resolved.insert(media_id, json!(id));
+                    }
+                }
+            }
+            if resolved.len() == ids.len() {
+                break;
+            }
+        }
+        Value::Object(resolved)
+    })
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn is_image(attachment: &Value) -> bool {
+    attachment["mimeType"]
+        .as_str()
+        .is_some_and(|kind| kind.starts_with("image/") && !kind.contains("svg"))
+}
+
+pub(crate) struct Images<'a> {
+    site: &'a Url,
+    attachments: Vec<&'a Value>,
+    pending: BTreeSet<String>,
+}
+
+impl<'a> Images<'a> {
+    pub fn new(site: &'a Url, attachments: &'a [Value]) -> Self {
+        Self {
+            site,
+            attachments: attachments
+                .iter()
+                .filter(|a| is_image(a) && a["id"].as_str().is_some())
+                .collect(),
+            pending: BTreeSet::new(),
+        }
+    }
+
+    pub fn blocks(&mut self, body: &Value) -> Vec<Block> {
+        let mut writer = Writer {
+            blocks: Vec::new(),
+            runs: Vec::new(),
+            images: self,
+            style: "paragraph",
+            list_depth: 0,
+            table_row: None,
+        };
+        if let Some(text) = body.as_str() {
+            writer.autolink(text, RunStyle::default());
+        } else {
+            writer.node(body, 0);
+        }
+        writer.flush();
+        writer.blocks
+    }
+
+    pub fn plan(&self) -> Value {
+        if self.pending.is_empty() {
+            return Value::Null;
+        }
+        let attachments: Vec<_> = self
+            .attachments
+            .iter()
+            .filter(|a| !a["mediaId"].is_string())
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        json!({"ids": self.pending, "attachments": attachments})
+    }
+}
+
+struct Writer<'a, 'b> {
+    blocks: Vec<Block>,
+    runs: Vec<Run>,
+    images: &'a mut Images<'b>,
+    style: &'static str,
+    list_depth: usize,
+    table_row: Option<Vec<Vec<Run>>>,
+}
+
+impl Writer<'_, '_> {
+    fn push(&mut self, text: &str, style: RunStyle) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(previous) = self.runs.last_mut().filter(|run| run.style == style) {
+            previous.text.push_str(text);
+        } else {
+            self.runs.push(Run {
+                text: text.to_owned(),
+                style,
+            });
+        }
+    }
+
+    fn plain(&mut self, text: &str) {
+        self.push(text, RunStyle::default());
+    }
+
+    fn flush(&mut self) {
+        let mut runs = std::mem::take(&mut self.runs);
+        while let Some(last) = runs.last_mut() {
+            last.text
+                .truncate(last.text.trim_end_matches(['\n', '\r', ' ', '\t']).len());
+            if !last.text.is_empty() {
+                break;
+            }
+            runs.pop();
+        }
+        if runs.is_empty() {
+            return;
+        }
+        let text = runs.iter().map(|run| run.text.as_str()).collect();
+        if runs.len() == 1 && runs[0].style == RunStyle::default() {
+            runs.clear();
+        }
+        self.blocks.push(Block::Text {
+            text,
+            style: self.style,
+            runs,
+        });
+    }
+
+    fn children(&mut self, node: &Value, depth: usize) {
+        for child in node["content"].as_array().into_iter().flatten() {
+            self.node(child, depth + 1);
+        }
+    }
+
+    fn node(&mut self, node: &Value, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match node["type"].as_str() {
+            Some("text") => {
+                let text = node["text"].as_str().unwrap_or_default();
+                let mut style = RunStyle::default();
+                for mark in node["marks"].as_array().into_iter().flatten() {
+                    match mark["type"].as_str() {
+                        Some("link") => {
+                            style.href = mark["attrs"]["href"]
+                                .as_str()
+                                .and_then(|href| web_url(self.images.site, href))
+                        }
+                        Some("strong") => style.bold = true,
+                        Some("em") => style.italic = true,
+                        Some("code") => style.code = true,
+                        Some("strike") => style.strike = true,
+                        _ => {}
+                    }
+                }
+                if self.style != "code" && !style.code && style.href.is_none() {
+                    self.autolink(text, style);
+                } else {
+                    self.push(text, style);
+                }
+            }
+            Some("hardBreak") => self.plain(
+                "
+",
+            ),
+            Some("mention") => {
+                let attrs = &node["attrs"];
+                let text = attrs["text"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("@User");
+                let href = attrs["id"]
+                    .as_str()
+                    .and_then(|id| profile_url(self.images.site, id));
+                self.push(
+                    text,
+                    RunStyle {
+                        href,
+                        ..Default::default()
+                    },
+                );
+            }
+            Some("emoji" | "status" | "placeholder") => {
+                let attrs = &node["attrs"];
+                if let Some(text) = attrs["text"]
+                    .as_str()
+                    .or_else(|| attrs["shortName"].as_str())
+                {
+                    self.plain(text);
+                }
+            }
+            Some("inlineCard" | "blockCard" | "embedCard") => {
+                let attrs = &node["attrs"];
+                if let Some(url) = attrs["url"]
+                    .as_str()
+                    .or_else(|| attrs["data"]["url"].as_str())
+                    .or_else(|| attrs["data"]["@id"].as_str())
+                {
+                    let href = web_url(self.images.site, url);
+                    let text = attrs["data"]["name"].as_str().unwrap_or(url);
+                    self.push(
+                        text,
+                        RunStyle {
+                            href,
+                            ..Default::default()
+                        },
+                    );
+                }
+                if node["type"] != "inlineCard" {
+                    self.flush();
+                }
+            }
+            Some("rule") => {
+                self.flush();
+                self.blocks.push(Block::Rule);
+            }
+            Some("heading" | "codeBlock") => {
+                self.flush();
+                let style = if node["type"] == "heading" {
+                    "heading"
+                } else {
+                    "code"
+                };
+                let previous = std::mem::replace(&mut self.style, style);
+                self.children(node, depth);
+                self.flush();
+                self.style = previous;
+            }
+            Some("paragraph") => {
+                self.children(node, depth);
+                if self.table_row.is_some() {
+                    self.plain(" ");
+                } else {
+                    self.flush();
+                }
+            }
+            Some("blockquote" | "panel") => {
+                self.flush();
+                let previous = std::mem::replace(&mut self.style, "quote");
+                self.children(node, depth);
+                self.flush();
+                self.style = previous;
+            }
+            Some("bulletList" | "orderedList") => {
+                self.flush();
+                let ordered = node["type"] == "orderedList";
+                let first = node["attrs"]["order"].as_u64().unwrap_or(1);
+                for (i, child) in node["content"].as_array().into_iter().flatten().enumerate() {
+                    self.plain(&"    ".repeat(self.list_depth.min(6)));
+                    if ordered {
+                        self.plain(&format!("{}. ", first.saturating_add(i as u64)));
+                    } else {
+                        self.plain("• ");
+                    }
+                    self.list_depth += 1;
+                    self.children(child, depth + 1);
+                    self.list_depth -= 1;
+                    self.flush();
+                }
+            }
+            Some("taskItem" | "blockTaskItem") => {
+                self.flush();
+                self.plain(if node["attrs"]["state"] == "DONE" {
+                    "☑  "
+                } else {
+                    "☐  "
+                });
+                self.children(node, depth);
+                self.flush();
+            }
+            Some("tableRow") if self.table_row.is_none() => {
+                self.flush();
+                self.table_row = Some(Vec::new());
+                self.children(node, depth);
+                let row = self.table_row.take().unwrap_or_default();
+                for (index, cell) in row.into_iter().enumerate() {
+                    if index > 0 {
+                        self.plain("  │  ");
+                    }
+                    let mut cell = cell;
+                    if let Some(last) = cell.last_mut() {
+                        last.text.truncate(last.text.trim_end().len());
+                    }
+                    for run in cell {
+                        self.push(&run.text, run.style);
+                    }
+                }
+                let previous = std::mem::replace(&mut self.style, "table_row");
+                self.flush();
+                self.style = previous;
+            }
+            Some("tableCell" | "tableHeader") if self.table_row.is_some() => {
+                self.children(node, depth);
+                let mut runs = std::mem::take(&mut self.runs);
+                if node["type"] == "tableHeader" {
+                    for run in &mut runs {
+                        run.style.bold = true;
+                    }
+                }
+                if let Some(row) = &mut self.table_row {
+                    row.push(runs);
+                }
+            }
+            Some("media" | "mediaInline") => self.image(&node["attrs"]),
+            _ => self.children(node, depth),
+        }
+    }
+
+    fn autolink(&mut self, text: &str, style: RunStyle) {
+        let mut rest = text;
+        while let Some(start) = rest.find("http") {
+            self.push(&rest[..start], style.clone());
+            rest = &rest[start..];
+            let has_scheme = rest.starts_with("https://") || rest.starts_with("http://");
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+                .unwrap_or(rest.len());
+            let token = &rest[..end];
+            let url = trim_url_end(token);
+            if let Some(href) = has_scheme.then(|| web_url(self.images.site, url)).flatten() {
+                let mut linked = style.clone();
+                linked.href = Some(href);
+                self.push(url, linked);
+                self.push(&token[url.len()..], style.clone());
+                rest = &rest[end..];
+            } else {
+                self.push("http", style.clone());
+                rest = &rest[4..];
+            }
+        }
+        self.push(rest, style);
+    }
+
+    fn image(&mut self, attrs: &Value) {
+        self.flush();
+        let id = attrs["id"].as_str().unwrap_or_default();
+        let alt = attrs["alt"].as_str().filter(|alt| !alt.trim().is_empty());
+        let attachments = &self.images.attachments;
+        let target = attachments
+            .iter()
+            .find(|a| a["id"].as_str() == Some(id) || a["mediaId"].as_str() == Some(id))
+            .and_then(|a| a["id"].as_str())
+            .or_else(|| {
+                let alt = alt?;
+                let mut matching = attachments
+                    .iter()
+                    .filter(|a| a["filename"].as_str() == Some(alt));
+                let first = matching.next()?;
+                matching
+                    .next()
+                    .is_none()
+                    .then(|| first["id"].as_str())
+                    .flatten()
+            });
+        let display = alt.unwrap_or("Embedded media").to_owned();
+        let block = match target {
+            Some(id) => Block::Image {
+                id: id.into(),
+                alt: display,
+            },
+            None if is_uuid(id) && attachments.iter().any(|a| !a["mediaId"].is_string()) => {
+                self.images.pending.insert(id.to_owned());
+                Block::PendingImage {
+                    id: id.into(),
+                    alt: display,
+                }
+            }
+            None => return,
+        };
+        self.blocks.push(block);
+    }
+}
+
+fn web_url(site: &Url, href: &str) -> Option<String> {
+    let candidate = if href.starts_with('/') && !href.starts_with("//") {
+        site.join(href)
+    } else {
+        Url::parse(href)
+    }
+    .ok()?;
+    (matches!(candidate.scheme(), "http" | "https")
+        && candidate.host_str().is_some()
+        && candidate.username().is_empty()
+        && candidate.password().is_none())
+    .then(|| candidate.to_string())
+}
+
+fn profile_url(site: &Url, account: &str) -> Option<String> {
+    if account.is_empty() || account == "." || account == ".." {
+        return None;
+    }
+    let mut profile = site.join("jira/people/").ok()?;
+    profile
+        .path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .push(account);
+    Some(profile.into())
+}
+
+fn trim_url_end(token: &str) -> &str {
+    let mut token = token.trim_end_matches(['.', ',', ';', '!', '?', ']', '}']);
+    while token.ends_with(')') && token.matches(')').count() > token.matches('(').count() {
+        token = token.strip_suffix(')').unwrap_or(token);
+    }
+    token
+}

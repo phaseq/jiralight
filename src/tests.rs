@@ -1,0 +1,508 @@
+use super::*;
+use std::collections::VecDeque;
+
+pub(super) type Transport =
+    Box<dyn Fn(&str, &Url, Option<Value>) -> Result<Response<Body>> + Send + Sync>;
+
+const MEDIA_ID: &str = "1b9626e4-32a8-47b6-a662-4f4b15401f17";
+
+fn mock_client() -> Client {
+    Client::new(Settings {
+        site: "https://example.atlassian.net/".into(),
+        email: "example@example.test".into(),
+        board: 42,
+        cloud_id: String::new(),
+        token: "fake-fixture-token".into(),
+    })
+    .unwrap()
+}
+
+fn reply(status: u16, data: Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(Body::builder().data(data.to_string().into_bytes()))
+        .unwrap()
+}
+
+#[test]
+fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
+    let calls = Mutex::new(VecDeque::from([
+        ("GET", "/rest/agile/1.0/board/42/sprint"),
+        ("GET", "/rest/agile/1.0/board/42/configuration"),
+        ("GET", "/rest/api/3/field"),
+        ("GET", "/rest/software/1.0/board/42/sprint/7/issue"),
+        ("GET", "/rest/software/1.0/board/42/sprint/7/issue"),
+        ("GET", "/rest/api/3/issue/EX-1/transitions"),
+        ("POST", "/rest/api/3/issue/EX-1/transitions"),
+        ("PUT", "/rest/api/3/issue/EX-1"),
+        ("POST", "/rest/api/3/issue/EX-1/worklog"),
+    ]));
+    let calls = std::sync::Arc::new(calls);
+    let remaining = calls.clone();
+    let mut client = mock_client();
+    client.fixture = Some(Box::new(move |method, url, payload| {
+        let expected = calls
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected Jira request");
+        assert_eq!((method, url.path()), expected);
+        let query = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        let payload = payload.unwrap_or(Value::Null);
+
+        Ok(match url.path() {
+            "/rest/agile/1.0/board/42/sprint" => reply(
+                200,
+                json!({"values": [
+                {"id": 8, "name": "Next", "state": "future"},
+                {"id": 7, "name": "Current", "state": "active"}
+            ], "isLast": true}),
+            ),
+            "/rest/agile/1.0/board/42/configuration" => reply(
+                200,
+                json!({
+                    "location": {"projectId": 27},
+                    "estimation": {"type": "field", "field": {"fieldId": "customfield_8"}}
+                }),
+            ),
+            "/rest/api/3/field" => reply(
+                200,
+                json!([
+                    {"id": "customfield_8", "name": "Story Points", "schema": {"type": "number"}}
+                ]),
+            ),
+            "/rest/software/1.0/board/42/sprint/7/issue" => {
+                assert_eq!(
+                    query.get("fields").unwrap(),
+                    "summary,status,assignee,customfield_8"
+                );
+                if let Some(token) = query.get("nextPageToken") {
+                    assert_eq!(token, "second/+page");
+                    reply(
+                        200,
+                        json!({"issues": [{"key": "EX-2", "fields": {"summary": "Next issue"}}], "isLast": true}),
+                    )
+                } else {
+                    reply(
+                        200,
+                        json!({"issues": [{"key": "EX-1", "fields": {
+                        "summary": "Deliver a change", "assignee": {"displayName": "Alex", "accountId": "fixture-user"},
+                        "status": {"name": "In progress"}, "customfield_8": 3
+                    }}], "nextPageToken": "second/+page"}),
+                    )
+                }
+            }
+            "/rest/api/3/issue/EX-1/transitions" if method == "GET" => reply(
+                200,
+                json!({"transitions": [
+                    {"id": "31", "name": "Resolve", "to": {"name": "Done"}, "fields": {
+                        "resolution": {"name": "Resolution", "required": true,
+                                       "schema": {"type": "resolution"}, "allowedValues": [{"id": "11", "name": "Fixed"}]}
+                    }}
+                ]}),
+            ),
+            "/rest/api/3/issue/EX-1/transitions" => {
+                assert_eq!(
+                    payload,
+                    json!({"transition": {"id": "31"}, "fields": {"resolution": {"id": "11"}}})
+                );
+                reply(204, Value::Null)
+            }
+            "/rest/api/3/issue/EX-1" => {
+                assert_eq!(payload, json!({"fields": {"customfield_8": 5.0}}));
+                reply(204, Value::Null)
+            }
+            "/rest/api/3/issue/EX-1/worklog" => {
+                assert_eq!(query.get("adjustEstimate").unwrap(), "leave");
+                assert_eq!(payload["timeSpent"], "1h 15m");
+                assert_eq!(
+                    payload.pointer("/comment/content/0/content/0/text"),
+                    Some(&json!("Implemented."))
+                );
+                reply(201, json!({"id": "44"}))
+            }
+            other => panic!("unexpected path {other}"),
+        })
+    }));
+
+    assert_eq!(client.call("sprints", &json!({})).unwrap()[0]["id"], 7);
+    let issues = client.call("issues", &json!({"sprint": 7})).unwrap();
+    assert_eq!(issues["issues"][0]["points"], 3);
+    assert_eq!(issues["issues"][0]["assignee_id"], "fixture-user");
+    assert_eq!(issues["issues"][1]["key"], "EX-2");
+    let issue = json!({"key": "EX-1", "status_id": "10"});
+    assert!(client.call("transition_options", &issue).unwrap().is_null());
+    let batch = json!({"issues": [issue]});
+    client.call("prefetch_transitions", &batch).unwrap();
+    client.call("prefetch_transitions", &batch).unwrap();
+    let transitions = client.call("transition_options", &issue).unwrap();
+    assert_eq!(
+        transitions,
+        client.call("transition_options", &issue).unwrap()
+    );
+    let option = &transitions[0]["required"][0]["options"][0];
+    assert_eq!(option["label"], "Fixed");
+    client
+        .call(
+            "transition",
+            &json!({"key": "EX-1", "id": "31", "fields": {
+                "resolution": {"kind": "choice", "value": option["value"]}
+            }}),
+        )
+        .unwrap();
+    assert!(client.call("transition_options", &issue).unwrap().is_null());
+    client
+        .call("points", &json!({"key": "EX-1", "value": "5"}))
+        .unwrap();
+    client
+        .call(
+            "worklog",
+            &json!({"key": "EX-1", "time": "1h 15m", "comment": "Implemented."}),
+        )
+        .unwrap();
+    assert!(remaining.lock().unwrap().is_empty());
+}
+
+#[test]
+fn detail_returns_before_inline_media_probes_and_preserves_partial_comments() {
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields {
+        merged: Some("customfield_101".into()),
+        customer: Some("customfield_102".into()),
+        ..Fields::default()
+    });
+    let body = json!({"type": "doc", "version": 1, "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "See figure."}]},
+        {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": MEDIA_ID, "type": "file"}}]}
+    ]});
+    let probe_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_probes = probe_count.clone();
+    client.fixture = Some(Box::new(move |method, url, _| {
+        assert_eq!(method, "GET");
+        let query = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        Ok(match url.path() {
+            "/rest/api/3/issue/EX-1" => reply(
+                200,
+                json!({"fields": {
+                    "description": body, "summary": "Example", "customfield_101": ["main"],
+                    "comment": {"startAt": 0, "total": 2, "comments": [
+                        {"body": body, "author": {"displayName": "Alex"}}
+                    ]},
+                    "customfield_102": {"name": "Example customer"}, "attachment": [
+                        {"id": "19", "filename": "figure.png", "mimeType": "image/png", "size": 6}
+                    ]
+                }}),
+            ),
+            "/rest/api/3/issue/EX-1/comment" => {
+                assert_eq!(query.get("startAt").unwrap(), "1");
+                reply(
+                    200,
+                    json!({"total": 2, "comments": [
+                        {"body": "Second comment", "author": {"displayName": "Morgan"}}
+                    ]}),
+                )
+            }
+            "/rest/api/3/attachment/content/19"
+                if query.get("redirect").is_some_and(|v| v == "true") =>
+            {
+                observed_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Response::builder()
+                    .status(303)
+                    .header(
+                        "Location",
+                        format!("https://api.media.atlassian.com/file/{MEDIA_ID}/binary"),
+                    )
+                    .body(Body::builder().data(vec![]))
+                    .unwrap()
+            }
+            "/rest/api/3/attachment/content/19" | "/rest/api/3/attachment/thumbnail/19" => {
+                assert_eq!(query.get("redirect").unwrap(), "false");
+                Response::builder()
+                    .header("Content-Type", "image/png")
+                    .body(Body::builder().data(b"figure".to_vec()))
+                    .unwrap()
+            }
+            other => panic!("unexpected path {other}"),
+        })
+    }));
+    let detail = client.call("detail", &json!({"key": "EX-1"})).unwrap();
+    assert_eq!(probe_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(detail["description"][1]["kind"], "pending_image");
+    assert_eq!(detail["description"][1]["id"], MEDIA_ID);
+    assert_eq!(detail["comments"][0]["blocks"][1]["id"], MEDIA_ID);
+    assert_eq!(detail["comments"][1]["author"], "Morgan");
+    assert_eq!(
+        client
+            .call("resolve_media", &detail["inline_media"])
+            .unwrap()[MEDIA_ID],
+        "19"
+    );
+    assert_eq!(probe_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(detail["attachments"][0]["name"], "figure.png");
+    assert_eq!(detail["fields"][1], json!(["Merged to", "main"]));
+    assert_eq!(detail["fields"][5], json!(["Customer", "Example customer"]));
+    assert_eq!(detail["url"], "https://example.atlassian.net/browse/EX-1");
+    assert_eq!(
+        client.call("preview", &json!({"id": "19"})).unwrap(),
+        "ZmlndXJl"
+    );
+
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let mark = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("jiralight-test-{mark}.png"));
+    client
+        .call("download", &json!({"id": "19", "path": path}))
+        .unwrap();
+    let content = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(content, b"figure");
+}
+
+#[test]
+fn restores_saved_sprint_when_it_has_closed() {
+    let mut client = mock_client();
+    client.fixture = Some(Box::new(|method, url, _| {
+        assert_eq!(method, "GET");
+        Ok(match url.path() {
+            "/rest/agile/1.0/board/42/sprint" => reply(
+                200,
+                json!({
+                    "values": [{"id": 8, "name": "Current", "state": "active"}], "isLast": true
+                }),
+            ),
+            "/rest/agile/1.0/sprint/7" => {
+                reply(200, json!({"id": 7, "name": "Previous", "state": "closed"}))
+            }
+            other => panic!("unexpected path {other}"),
+        })
+    }));
+    let sprints = client.call("sprints", &json!({"selected": 7})).unwrap();
+    assert_eq!(sprints[0]["id"], 8);
+    assert_eq!(sprints[1]["id"], 7);
+    assert_eq!(sprints[1]["state"], "closed");
+}
+
+#[test]
+fn revisiting_details_uses_cache_and_refresh_reloads_comments() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields {
+        points: Some("customfield_8".into()),
+        ..Fields::default()
+    });
+    let requests = Arc::new(AtomicUsize::new(0));
+    let calls = requests.clone();
+    client.fixture = Some(Box::new(move |method, url, _| {
+        assert_eq!(url.path(), "/rest/api/3/issue/EX-1");
+        if method == "PUT" {
+            return Ok(reply(204, Value::Null));
+        }
+        let count = calls.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(reply(
+            200,
+            json!({"fields": {
+                "summary": "Example",
+                "comment": {"startAt": 0, "total": 1, "comments": [
+                    {"body": format!("Comment {count}"), "author": {"displayName": "Alex"}}
+                ]}
+            }}),
+        ))
+    }));
+    let args = json!({"key": "EX-1"});
+    assert!(client.call("cached_detail", &args).unwrap().is_null());
+    let first = client.call("detail", &args).unwrap();
+    assert_eq!(client.call("cached_detail", &args).unwrap(), first);
+    assert_eq!(client.call("detail", &args).unwrap(), first);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+    let latest = client
+        .call("detail", &json!({"key": "EX-1", "refresh": true}))
+        .unwrap();
+    assert_eq!(latest["comments"][0]["blocks"][0]["text"], "Comment 2");
+    client
+        .call("points", &json!({"key": "EX-1", "value": "3"}))
+        .unwrap();
+    assert!(client.call("cached_detail", &args).unwrap().is_null());
+}
+
+#[test]
+fn detail_preserves_formatting_and_safe_link_targets() {
+    let site = Url::parse("https://example.atlassian.net/").unwrap();
+    let mut images = media::Images::new(&site, &[]);
+    let blocks = serde_json::to_value(images.blocks(&json!({"type": "doc", "content": [
+        {"type": "heading", "content": [{"type": "text", "text": "Acceptance criteria"}]},
+        {"type": "paragraph", "content": [
+            {"type": "text", "text": "Ask ", "marks": [{"type":"strong"}]},
+            {"type": "mention", "attrs": {"id": "557057:alex", "text": "@Alex"}},
+            {"type": "text", "text": " about "},
+            {"type": "inlineCard", "attrs": {"url": "https://example.com/spec"}},
+            {"type": "text", "text": " or see (https://example.com/a_(b)). "},
+            {"type": "text", "text": "Unsafe link", "marks": [{"type":"link", "attrs": {"href":"javascript:alert(1)"}}]}
+        ]},
+        {"type": "codeBlock", "content": [{"type": "text", "text": "  cargo test\n  ./verify"}]},
+        {"type": "mediaSingle", "content": [{"type":"media", "attrs": {"id": MEDIA_ID, "alt": "Unknown image"}}]}
+    ]}))).unwrap();
+    assert_eq!(blocks.as_array().unwrap().len(), 3);
+    assert_eq!(blocks[0]["style"], "heading");
+    assert_eq!(blocks[1]["runs"][0]["bold"], true);
+    assert_eq!(blocks[1]["runs"][1]["text"], "@Alex");
+    assert_eq!(
+        blocks[1]["runs"][1]["href"],
+        "https://example.atlassian.net/jira/people/557057:alex"
+    );
+    let links: Vec<_> = blocks[1]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|run| run["href"].as_str())
+        .collect();
+    assert_eq!(links.len(), 3);
+    assert_eq!(links[2], "https://example.com/a_(b)");
+    assert!(blocks[1]["text"].as_str().unwrap().ends_with("Unsafe link"));
+    assert_eq!(blocks[2]["style"], "code");
+    assert_eq!(blocks[2]["text"], "  cargo test\n  ./verify");
+}
+
+#[test]
+fn bulk_download_keeps_existing_files_and_reports_partial_failure() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut client = mock_client();
+    client.fixture = Some(Box::new(|method, url, _| {
+        assert_eq!(method, "GET");
+        Ok(match url.path() {
+            "/rest/api/3/issue/EX-1" => {
+                assert!(url
+                    .query_pairs()
+                    .any(|(name, value)| name == "fields" && value == "attachment"));
+                reply(
+                    200,
+                    json!({"fields": {"attachment": [
+                        {"id": "1", "filename": "report.txt"},
+                        {"id": "2", "filename": "report.txt"},
+                        {"id": "3", "filename": "CON.txt"},
+                        {"id": "4", "filename": "../../secret.txt"},
+                        {"id": "5", "filename": "failed.txt"}
+                    ]}}),
+                )
+            }
+            "/rest/api/3/attachment/content/5" => {
+                reply(403, json!({"errorMessages":["Not accessible"]}))
+            }
+            path if path.starts_with("/rest/api/3/attachment/content/") => Response::builder()
+                .header("Content-Type", "application/octet-stream")
+                .body(Body::builder().data(b"attachment data".to_vec()))
+                .unwrap(),
+            other => panic!("unexpected path {other}"),
+        })
+    }));
+    let mark = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("jiralight-download-{mark}"));
+    let folder = root.join("EX-1");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("report.txt"), b"keep original").unwrap();
+
+    let result = client
+        .call("download_all", &json!({"key": "EX-1", "directory": root}))
+        .unwrap();
+    let saved = result["saved"].as_array().unwrap();
+    assert_eq!(saved.len(), 4);
+    assert_eq!(saved[0], "report (2).txt");
+    assert_eq!(saved[1], "report (3).txt");
+    assert_eq!(saved[2], "_CON.txt");
+    assert!(saved[3].as_str().unwrap().ends_with("secret.txt"));
+    assert_eq!(result["failed"][0]["name"], "failed.txt");
+    assert_eq!(
+        std::fs::read(folder.join("report.txt")).unwrap(),
+        b"keep original"
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 5);
+    assert!(!root.join("secret.txt").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn today_counts_only_my_logs_within_local_day_and_includes_recent_unindexed_issues() {
+    fn log(id: &str, author: &str, started: &str, seconds: u64) -> Value {
+        json!({"id": id, "author": {"accountId": author}, "started": started, "timeSpentSeconds": seconds})
+    }
+    let mut client = mock_client();
+    let day = worklogs::Day::fixture("2026-11-29T23:00:00Z", "2026-11-30T23:00:00Z");
+    client.worklogs.record("NEW-1");
+    client.fixture = Some(Box::new(|method, url, payload| {
+        let response = match url.path() {
+            "/rest/api/3/myself" => {
+                assert_eq!(method, "GET");
+                reply(200, json!({"accountId": "my-account"}))
+            }
+            "/rest/api/3/search/jql" => {
+                assert_eq!(method, "POST");
+                let request = payload.unwrap();
+                assert!(request["jql"]
+                    .as_str()
+                    .unwrap()
+                    .contains("worklogAuthor = currentUser()"));
+                if request["nextPageToken"] == "next" {
+                    reply(200, json!({"issues": [{"key": "OTHER-1"}], "isLast": true}))
+                } else {
+                    reply(
+                        200,
+                        json!({"issues": [{"key": "OTHER-1"}], "nextPageToken": "next"}),
+                    )
+                }
+            }
+            "/rest/api/3/issue/OTHER-1/worklog" => {
+                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(
+                    query.get("startedAfter").map(|v| v.as_ref()),
+                    Some("1795993199999")
+                );
+                assert_eq!(
+                    query.get("startedBefore").map(|v| v.as_ref()),
+                    Some("1796079600000")
+                );
+                if query.get("startAt").map(|v| v.as_ref()) == Some("2") {
+                    reply(
+                        200,
+                        json!({"total": 5, "worklogs": [
+                            log("3", "my-account", "2026-11-29T22:59:59.999+0000", 4000),
+                            log("4", "my-account", "2026-12-01T00:00:00.000+0100", 4000),
+                            log("5", "my-account", "2026-11-30T17:00:00.000+0100", 1800)
+                        ]}),
+                    )
+                } else {
+                    reply(
+                        200,
+                        json!({"total": 5, "worklogs": [
+                            log("1", "my-account", "2026-11-30T00:00:00.000+0100", 3600),
+                            log("2", "another-user", "2026-11-30T11:00:00Z", 2000)
+                        ]}),
+                    )
+                }
+            }
+            "/rest/api/3/issue/NEW-1/worklog" => reply(
+                200,
+                json!({"total": 1, "worklogs": [
+                    log("6", "my-account", "2026-11-30T19:00:00Z", 900)
+                ]}),
+            ),
+            path => panic!("unexpected daily worklog request: {path}"),
+        };
+        Ok(response)
+    }));
+    let total = client.worklogs.today(&client, day).unwrap();
+    assert_eq!(total, json!({"seconds": 6300, "display": "1h 45m"}));
+}
