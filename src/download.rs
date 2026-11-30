@@ -4,7 +4,24 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How long attachments opened in a viewer stay cached.
+const KEEP_OPENED_FILES: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Cache for attachments opened in a viewer, shared by all sessions for a Jira site.
+/// Attachment IDs are unique per site, so the site's host separates the caches.
+pub(crate) fn opened_files(host: &str) -> PathBuf {
+    std::env::temp_dir()
+        .join("JiraLight Attachments")
+        .join(host)
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        remove_expired(&self.files);
+    }
+}
 
 impl Client {
     pub(crate) fn download(&self, data: &Value) -> Result<Value> {
@@ -16,6 +33,23 @@ impl Client {
         let scratch = self.stream_attachment(id, parent)?;
         fs::rename(&scratch.0, destination).map_err(save_error)?;
         Ok(Value::Null)
+    }
+
+    /// Saves an attachment in the cache for a viewer, such as Quick Look, and returns its
+    /// path. Files are reused for a day and deleted after that.
+    pub(crate) fn attachment_file(&self, data: &Value) -> Result<Value> {
+        let id = string(data, "id")?;
+        let name = safe_filename(data["name"].as_str().unwrap_or("Attachment"), id);
+        remove_expired(&self.files);
+        // Jira rejects IDs that are not digits, so each attachment gets its own folder.
+        let folder = self.files.join(id);
+        let path = folder.join(name);
+        if age(&path).is_none_or(|age| age >= KEEP_OPENED_FILES) {
+            fs::create_dir_all(&folder).map_err(save_error)?;
+            let scratch = self.stream_attachment(id, &folder)?;
+            fs::rename(&scratch.0, &path).map_err(save_error)?;
+        }
+        Ok(json!(path))
     }
 
     pub(crate) fn download_all(&self, data: &Value) -> Result<Value> {
@@ -93,6 +127,29 @@ impl Client {
         drop(file);
         result.map_err(save_error)?;
         Ok(scratch)
+    }
+}
+
+/// Time since a file was saved, or None if it is missing.
+fn age(path: &Path) -> Option<Duration> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(modified.elapsed().unwrap_or_default())
+}
+
+/// Deletes cached files older than a day, including unfinished downloads, and
+/// the attachment folders they leave empty.
+fn remove_expired(cache: &Path) {
+    let Ok(folders) = fs::read_dir(cache) else {
+        return;
+    };
+    for folder in folders.flatten().map(|entry| entry.path()) {
+        for file in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if age(&file.path()).is_some_and(|age| age >= KEEP_OPENED_FILES) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+        // Fails while the folder still holds a recent file.
+        let _ = fs::remove_dir(&folder);
     }
 }
 

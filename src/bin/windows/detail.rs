@@ -12,10 +12,12 @@ use windows_sys::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::rich::{Fonts, LinkHit, Paragraph, BOLD, TITLE};
-use super::{instance, wide, REPLY};
+use super::{instance, wide, OPEN_IMAGE, REPLY};
 
 /// Link target prefix for a comment's Reply action. The suffix is the comment's index.
 const REPLY_LINK: &str = "jiralight:reply:";
+/// Link target prefix for an inline image. The suffix is the image's line index.
+const IMAGE_LINK: &str = "jiralight:image:";
 
 pub(super) struct Pane {
     lines: Vec<Line>,
@@ -285,6 +287,14 @@ impl Pane {
         }
     }
 
+    /// Returns the ID of the inline image on a line, as shown by `IMAGE_LINK`.
+    pub fn image_at(&self, index: usize) -> Option<&str> {
+        match self.lines.get(index) {
+            Some(Line::Image(id, Some(_))) => Some(id),
+            _ => None,
+        }
+    }
+
     fn link_at(&self, point: POINT) -> Option<&str> {
         self.links
             .iter()
@@ -316,7 +326,7 @@ impl Pane {
         let right = (bounds.right - 14).max(15);
         let muted = GetSysColor(COLOR_GRAYTEXT);
         let regular = GetSysColor(COLOR_WINDOWTEXT);
-        for line in &self.lines {
+        for (index, line) in self.lines.iter().enumerate() {
             match line {
                 Line::Property {
                     label,
@@ -436,6 +446,16 @@ impl Pane {
                                 height,
                             );
                         }
+                        // Clicking the image opens the full attachment.
+                        self.links.push(LinkHit {
+                            rect: RECT {
+                                left: content_left,
+                                top,
+                                right: content_left + width,
+                                bottom: top + height,
+                            },
+                            target: format!("{IMAGE_LINK}{index}").into(),
+                        });
                     }
                     top += height + 12;
                 }
@@ -570,10 +590,14 @@ unsafe extern "system" fn proc(
                         y: (lparam >> 16) as i16 as i32,
                     };
                     if let Some(url) = pane.link_at(point) {
-                        if let Some(index) = url.strip_prefix(REPLY_LINK) {
-                            if let std::result::Result::Ok(index) = index.parse::<usize>() {
-                                PostMessageW(GetParent(window), REPLY, index, 0);
-                            }
+                        let action = [(REPLY_LINK, REPLY), (IMAGE_LINK, OPEN_IMAGE)]
+                            .into_iter()
+                            .find_map(|(prefix, message)| {
+                                let index = url.strip_prefix(prefix)?.parse::<usize>().ok()?;
+                                Some((message, index))
+                            });
+                        if let Some((message, index)) = action {
+                            PostMessageW(GetParent(window), message, index, 0);
                         } else if url.starts_with("https://") || url.starts_with("http://") {
                             ShellExecuteW(
                                 window,

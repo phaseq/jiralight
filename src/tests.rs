@@ -657,3 +657,63 @@ fn comments_follow_jira_threads_and_replies_mention_the_author() {
         "Looks good."
     );
 }
+
+#[test]
+fn opened_attachments_stay_cached_for_a_day() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let downloads = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = downloads.clone();
+    let mut client = mock_client();
+    let mark = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache = std::env::temp_dir().join(format!("jiralight-cache-{mark}"));
+    client.files = cache.clone();
+    client.fixture = Some(Box::new(move |method, path, query, _| {
+        assert_eq!((method, path), ("GET", "/rest/api/3/attachment/content/19"));
+        assert_eq!(query, [("redirect", "false")]);
+        counted.fetch_add(1, Ordering::Relaxed);
+        Ok(Response::builder()
+            .header("Content-Type", "image/png")
+            .body(Body::builder().data(b"full image".to_vec()))
+            .unwrap())
+    }));
+    let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    let backdate = |path: &std::path::Path| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(two_days_ago).unwrap();
+    };
+    let expired = cache.join("7").join("old.png");
+    std::fs::create_dir_all(expired.parent().unwrap()).unwrap();
+    std::fs::write(&expired, b"old").unwrap();
+    backdate(&expired);
+
+    let image = json!({"id": "19", "name": "../screen:shot.png"});
+    let first = client.call("attachment_file", &image).unwrap();
+    let path = std::path::PathBuf::from(first.as_str().unwrap());
+    assert_eq!(path, cache.join("19").join("_screen_shot.png"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"full image");
+    assert!(!cache.join("7").exists());
+    assert_eq!(client.call("attachment_file", &image).unwrap(), first);
+    assert_eq!(downloads.load(Ordering::Relaxed), 1);
+    assert!(client
+        .call("attachment_file", &json!({"id": "../19"}))
+        .is_err());
+
+    // A file older than a day is downloaded again.
+    backdate(&path);
+    assert_eq!(client.call("attachment_file", &image).unwrap(), first);
+    assert_eq!(downloads.load(Ordering::Relaxed), 2);
+
+    // Ending the session keeps recent files and deletes expired ones.
+    drop(client);
+    assert!(path.is_file());
+    backdate(&path);
+    let mut later = mock_client();
+    later.files = cache.clone();
+    drop(later);
+    assert!(!cache.join("19").exists());
+    std::fs::remove_dir_all(cache).unwrap();
+}

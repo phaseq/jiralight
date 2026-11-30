@@ -38,6 +38,8 @@ pub struct Client {
     cache: cache::Cache,
     workflows: workflows::Workflows,
     worklogs: worklogs::Worklogs,
+    /// Cache for attachments opened in a viewer. See `download::opened_files`.
+    files: std::path::PathBuf,
     #[cfg(test)]
     fixture: Option<tests::Transport>,
 }
@@ -106,6 +108,7 @@ impl Client {
             cache: cache::Cache::default(),
             workflows: workflows::Workflows::default(),
             worklogs: worklogs::Worklogs::default(),
+            files: download::opened_files(&host),
             #[cfg(test)]
             fixture: None,
         })
@@ -151,6 +154,7 @@ impl Client {
             }
             "comment" => self.comment(issue_key(data)?, data),
             "download" => self.download(data),
+            "attachment_file" => self.attachment_file(data),
             "download_all" => self.download_all(data),
             "preview" => self.cached(format!("preview:{}", string(data, "id")?), || {
                 self.preview(data)

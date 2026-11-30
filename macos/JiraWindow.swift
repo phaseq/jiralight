@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import Quartz
 
 final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private let window = JiraMainWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
@@ -50,6 +51,11 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private var detailTicket = UUID()
     private var detailRequest: DispatchWorkItem?
     private var imageViews: [String: [ImageHolder]] = [:]
+    private var attachmentNames: [String: String] = [:]
+    /// Cached files from `attachment_file`, by attachment ID.
+    private var openedFiles: [String: URL] = [:]
+    /// The issue whose files Quick Look lists.
+    private var previewIssue: String?
     private var boardTicket = UUID()
     private var canEditPoints = false
     private var updatingTable = false
@@ -80,6 +86,11 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Releasing the session deletes Quick Look files cached for more than a day.
+        connection = nil
+    }
 
     private func makeMenu() {
         let bar = NSMenu()
@@ -702,6 +713,10 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         bulkButton = bulk
         sectionHeader("Attachments (\(attachments.count))", action: bulk)
 
+        attachmentNames = [:]
+        for item in attachments {
+            if let id = item["id"] as? String, let name = item["name"] as? String { attachmentNames[id] = name }
+        }
         for item in attachments {
             guard item["id"] is String, let filename = item["name"] as? String else { continue }
             let download = ItemButton(title: filename, target: self, action: #selector(downloadAttachment(_:)))
@@ -801,7 +816,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                     if let attachment = mapping[id] {
                         self.loadImage(id, attachment: attachment, ticket: ticket)
                     } else {
-                        self.completeImage(id, thumbnail: nil)
+                        self.completeImage(id, attachment: nil, thumbnail: nil)
                     }
                 }
             }
@@ -824,12 +839,12 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             let thumbnail = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, options as CFDictionary) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.detailTicket == ticket else { return }
-                self.completeImage(id, thumbnail: thumbnail)
+                self.completeImage(id, attachment: attachment, thumbnail: thumbnail)
             }
         }
     }
 
-    private func completeImage(_ id: String, thumbnail: CGImage?) {
+    private func completeImage(_ id: String, attachment: String?, thumbnail: CGImage?) {
         let image = thumbnail.map { NSImage(cgImage: $0, size: .zero) }
         for holder in imageViews.removeValue(forKey: id) ?? [] {
             guard let image else {
@@ -838,9 +853,13 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 continue
             }
             holder.isHidden = false
-            let view = NSImageView(image: image)
+            let view = InlineImageView(image: image)
             view.imageScaling = .scaleProportionallyDown
             view.setAccessibilityLabel(holder.alt)
+            if let attachment {
+                view.toolTip = "Click to open in Quick Look"
+                view.open = { [weak self] in self?.openAttachment(attachment) }
+            }
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             holder.addArrangedSubview(view)
             view.widthAnchor.constraint(lessThanOrEqualTo: holder.widthAnchor).isActive = true
@@ -863,6 +882,57 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 case .failure(let error): self.showError(error); self.setNotice(error.localizedDescription)
                 }
             }
+        }
+    }
+
+    /// Shows an attachment in Quick Look. The shared client caches the full file for a day.
+    private func openAttachment(_ id: String) {
+        // Files opened before need no round trip through the download queue.
+        if let url = openedFiles[id], FileManager.default.fileExists(atPath: url.path) {
+            showPreview(url)
+            return
+        }
+        let name = attachmentNames[id] ?? "Image"
+        let key = selectedKey
+        setNotice("Opening \(name)…")
+        request("attachment_file", ["id": id, "name": name], on: downloads) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let path as String):
+                let url = URL(fileURLWithPath: path)
+                self.openedFiles[id] = url
+                guard self.selectedKey == key else { return }
+                self.setNotice("Opened \(name).")
+                self.showPreview(url)
+            case .success:
+                self.setNotice("Could not open \(name).")
+            case .failure(let error):
+                self.setNotice(error.localizedDescription)
+                self.showError(error)
+            }
+        }
+    }
+
+    /// Quick Look keeps the previews of an issue's opened files as separate items, so switching
+    /// back to one only moves the panel's selection instead of rendering the file again.
+    private func showPreview(_ url: URL) {
+        guard let panel = QLPreviewPanel.shared() else { return }
+        if previewIssue != selectedKey {
+            previewIssue = selectedKey
+            window.previewURLs = []
+        }
+        var index = window.previewURLs.firstIndex(of: url)
+        if index == nil {
+            window.previewURLs.append(url)
+            index = window.previewURLs.count - 1
+            if panel.isVisible { panel.reloadData() }
+        }
+        guard let index else { return }
+        if panel.isVisible {
+            if panel.currentPreviewItemIndex != index { panel.currentPreviewItemIndex = index }
+        } else {
+            window.previewIndex = index
+            panel.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -1187,11 +1257,32 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     }
 }
 
-private final class JiraMainWindow: NSWindow {
+private final class JiraMainWindow: NSWindow, QLPreviewPanelDataSource {
     var closeIssue: (() -> Bool)?
+    /// The files Quick Look lists, in the order they were opened. The window controls the
+    /// panel while it is key.
+    var previewURLs: [URL] = []
+    /// The item the panel selects when it opens.
+    var previewIndex = 0
 
     override func cancelOperation(_ sender: Any?) {
         if closeIssue?() != true { super.cancelOperation(sender) }
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { !previewURLs.isEmpty }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = self
+        panel.reloadData()
+        panel.currentPreviewItemIndex = min(previewIndex, previewURLs.count - 1)
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) { panel.dataSource = nil }
+
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURLs.count }
+
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        previewURLs.indices.contains(index) ? previewURLs[index] as NSURL : nil
     }
 }
 
@@ -1295,6 +1386,34 @@ private final class TopAlignedView: NSView {
 /// A button for one attachment or comment in the issue details.
 private final class ItemButton: NSButton {
     var item: JSONObject = [:]
+}
+
+/// An inline image that opens the full attachment when clicked.
+private final class InlineImageView: NSImageView {
+    var open: (() -> Void)? {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+
+    // Handle the click here rather than starting NSImageView's drag tracking.
+    override func mouseDown(with event: NSEvent) {
+        if open == nil { super.mouseDown(with: event) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let open, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        open()
+    }
+
+    override func resetCursorRects() {
+        if open != nil { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { open == nil ? .image : .button }
+
+    override func accessibilityPerformPress() -> Bool {
+        open?()
+        return open != nil
+    }
 }
 
 private final class ImageHolder: NSStackView {

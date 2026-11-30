@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use settings::{Settings, SprintFilters};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +36,8 @@ const SELECT: u32 = WM_APP + 2;
 const START: u32 = WM_APP + 3;
 /// Posted by the detail pane when someone chooses Reply. WPARAM is the comment index.
 const REPLY: u32 = WM_APP + 4;
+/// Posted by the detail pane when someone clicks an inline image. WPARAM is its line index.
+const OPEN_IMAGE: u32 = WM_APP + 5;
 const TODAY_TIMER: usize = 1;
 const SPRINT: u16 = 101;
 const ASSIGNEE: u16 = 102;
@@ -139,6 +141,7 @@ enum Tag {
     Download(String),
     DownloadAll(String),
     Comment(String),
+    OpenFile(String),
 }
 struct Completion {
     generation: u64,
@@ -227,6 +230,8 @@ struct App {
     assignees: Vec<Option<String>>,
     attachments: Vec<Value>,
     comments: Vec<Value>,
+    /// Attachment IDs for inline images that Jira identified by media ID.
+    image_attachments: HashMap<String, String>,
     loaded_sprint: Option<u64>,
     selected: Option<String>,
     can_edit_points: bool,
@@ -264,6 +269,7 @@ impl App {
             assignees: Vec::new(),
             attachments: Vec::new(),
             comments: Vec::new(),
+            image_attachments: HashMap::new(),
             loaded_sprint: None,
             selected: None,
             can_edit_points: false,
@@ -529,7 +535,7 @@ impl App {
     fn request(&self, request: &'static str, args: Value, tag: Tag) {
         let queue = match tag {
             Tag::Preview(_, _) => &self.assets,
-            Tag::Download(_) | Tag::DownloadAll(_) => &self.downloads,
+            Tag::Download(_) | Tag::DownloadAll(_) | Tag::OpenFile(_) => &self.downloads,
             Tag::Media(_, _) => &self.media,
             Tag::Workflow(_) => &self.workflow_worker,
             Tag::Today(_) => &self.worklog_worker,
@@ -778,6 +784,7 @@ impl App {
     fn load_detail(&mut self) {
         self.detail_ticket.fetch_add(1, Ordering::Relaxed);
         self.comments.clear();
+        self.image_attachments.clear();
         self.set_attachments(Vec::new());
         let issue = self.selected.as_deref().and_then(|key| {
             self.issues
@@ -941,6 +948,8 @@ impl App {
                 let mapping = result.unwrap_or_default();
                 for id in ids {
                     if let Some(attachment) = mapping[&id].as_str() {
+                        self.image_attachments
+                            .insert(id.clone(), attachment.to_owned());
                         self.request(
                             "preview",
                             json!({"id": attachment}),
@@ -1030,6 +1039,22 @@ impl App {
                     Err(error) => self.error(&error),
                 }
             }
+            (Tag::OpenFile(name), result) => match result {
+                Ok(path) => {
+                    self.notice(&format!("Opened {name}."));
+                    unsafe {
+                        ShellExecuteW(
+                            self.window,
+                            wide("open").as_ptr(),
+                            wide(value_str(&path)).as_ptr(),
+                            null(),
+                            null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+                Err(error) => self.error(&error),
+            },
             (Tag::Download(filename), result) => {
                 self.downloading = false;
                 self.update_actions();
@@ -1167,6 +1192,26 @@ impl App {
         self.update_actions();
         self.notice("Saving to Jira…");
         self.request("comment", args, Tag::Comment(key));
+    }
+
+    /// Opens the full attachment behind an inline image in the default viewer.
+    fn open_image(&mut self, line: usize) {
+        let Some(id) = self.pane.borrow().image_at(line).map(str::to_owned) else {
+            return;
+        };
+        let attachment = self.image_attachments.get(&id).cloned().unwrap_or(id);
+        let name = self
+            .attachments
+            .iter()
+            .find(|item| item["id"].as_str() == Some(attachment.as_str()))
+            .map_or("Image", |item| value_str(&item["name"]))
+            .to_owned();
+        self.notice(&format!("Opening {name}…"));
+        self.request(
+            "attachment_file",
+            json!({"id": attachment, "name": name}),
+            Tag::OpenFile(name),
+        );
     }
 
     fn set_today(&self, value: &str) {
@@ -1540,11 +1585,14 @@ unsafe extern "system" fn window_proc(
                 START => app.start(),
                 SELECT => app.select_issue(),
                 REPLY => app.add_comment(Some(wparam)),
+                OPEN_IMAGE => app.open_image(wparam),
                 WM_TIMER if wparam == TODAY_TIMER => app.refresh_today(true),
                 WM_TIMECHANGE => app.refresh_today(true),
                 WM_COMMAND => app.command(wparam),
                 RESPONSE => {}
                 WM_DESTROY => {
+                    // Releasing the session deletes viewer files cached for more than a day.
+                    app.client = None;
                     PostQuitMessage(0);
                     return 0;
                 }
