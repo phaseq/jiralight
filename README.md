@@ -2,6 +2,8 @@
 
 JiraLight is a native Jira Cloud sprint client. It uses AppKit on macOS, Win32 on Windows, and a shared Rust Jira client. The app fetches the sprint on startup and on refresh. When you select an issue, its details and comments appear as soon as Jira returns them. Inline image previews load in the background. Recent details expire after two minutes and previews after five minutes. The shared in-memory cache holds up to 12 MiB of payloads and evicts the least recently used entries when it reaches its limit. **Refresh** clears cached issue details and fetches the latest details for the selected issue.
 
+The architecture and interaction decisions are documented in the [JiraLight ADR](docs/adr/0001-native-desktop-jira-client.md).
+
 ## Run
 
 - **macOS 13 or later.** Open `build/JiraLight.app`. To build for your Mac, install the Rust toolchain and Xcode or its command line tools, then run `./macos/build.sh`.

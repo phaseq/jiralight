@@ -1,0 +1,37 @@
+# ADR 0001 — Native desktop interfaces with a shared Jira Cloud client
+
+**Status** Accepted and implemented
+
+## Context
+
+JiraLight is a Windows and macOS client for day-to-day sprint work. The priorities agreed in the project discussion were low memory and CPU use, fast repeated actions, and a readable issue view. A typical session involves filtering a sprint by assignee, opening and revisiting issues, changing states and story points, logging work, and checking the day’s total. Jira’s web interface remains available through **Open in Jira** for the full Jira feature set.
+
+## Decision
+
+Use Swift and AppKit on macOS, Rust and Win32 on Windows, and a shared Rust Jira Cloud client. AppKit calls the Rust library through a C ABI. The Windows application calls the library directly. The shared client owns Jira API requests, workflow and field handling, worklog totals, attachment transfers, and caching. The native interfaces own layout, input, and platform integration. [macOS bridge](../../macos/JiraCore.h) · [Windows entry point](../../src/bin/jiralight.rs) · [Shared client](../../src/lib.rs)
+
+Connect directly to Jira Cloud with an Atlassian API token for the current desktop deployment. Store tokens in macOS Keychain or Windows Credential Manager. Jira remains the source of truth for permissions, status changes, worklogs, and issue data. Discover board-specific Jira fields at runtime. Consider Atlassian OAuth with a server-side secret if the app is distributed more broadly. [macOS settings](../../macos/Connection.swift) · [Windows settings](../../src/bin/windows/settings.rs)
+
+## Interaction and performance decisions
+
+- **Sprint workspace.** Default to the active sprint. Remember the selected sprint and assignee per Jira account and board, and restore a saved closed sprint when Jira still exposes it. Filter by assignee locally. Keep work logging, state changes, and story point edits in the sprint view.
+- **Fast issue opening.** Request the description and embedded comment page together, and fetch additional comment pages when needed. Render the text and properties as soon as they arrive. Resolve and load inline images in the background. In a read-only check on CUT-16384, the issue and all eight comments loaded in 0.22 seconds with field metadata already available. The earlier sequential image lookups alone took 3.40 seconds. [Shared client](../../src/lib.rs) · [Inline media handling](../../src/media.rs)
+- **Bounded cache.** Keep recent details and previews in memory. Details expire after two minutes and previews after five. The shared cache holds up to 12 MiB of payloads and evicts the least recently used entries under pressure. **Refresh** clears cached issue details and fetches the latest details for the selected issue. [Cache](../../src/cache.rs)
+- **Fast state changes.** Prefetch transitions for the open sprint in background batches of up to four issues. Reuse each issue’s options for the session while its state is unchanged. Fetch fresh options for the affected issue after a transition. Preserve Jira’s issue-specific permissions and required transition fields. [Workflow cache](../../src/workflows.rs)
+- **Readable issue details.** Put the description and its formatting first, followed by a compact property table, attachments, and comments grouped by author and timestamp. Show inline images directly in the content. Open web links, Jira mentions, and the live issue in the default browser. [macOS detail view](../../macos/JiraWindow.swift) · [Windows detail view](../../src/bin/windows/detail.rs)
+- **Attachment downloads.** Stream files to disk. **Download All** places them in the operating system’s Downloads folder under the issue key, assigns distinct names to duplicates, and reports individual failures. [Downloads](../../src/download.rs)
+- **Daily work total.** Show the signed-in user’s worklogs across visible Jira issues for the computer’s local day. Use Jira search to find candidate issues, then count worklog entries by author and start time. Update the total after a successful worklog, at midnight, and on **Refresh**. [Worklog totals](../../src/worklogs.rs)
+
+## Alternatives considered
+
+| Option | Assessment |
+| --- | --- |
+| Native AppKit and Win32 | Fits the resource-use priority and provides direct access to desktop controls and services. Requires two UI implementations around one Jira client. |
+| Tauri with a lightweight TypeScript UI | Shares one UI and uses the system webview on each platform. Adds a webview rendering process. |
+| Browser extension | Runs inside an existing browser. Couples deployment and the user’s workspace to the browser. |
+
+## Consequences
+
+Shared Jira behavior and fixture tests cover both platforms. Layout, accessibility, and desktop interactions need verification on each operating system. The app makes on-demand and background requests for user-visible work. Jira’s permissions, available API fields, and search index determine the data the client can retrieve.
+
+The macOS UI has been smoke-tested and the Windows executable builds successfully. Windows runtime verification remains open.
