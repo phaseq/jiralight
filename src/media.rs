@@ -1,52 +1,47 @@
 use crate::{is_uuid, Client};
-use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
-use url::Url;
+use ureq::http::Uri;
 
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum Block {
-    Text {
-        text: String,
-        style: &'static str,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        runs: Vec<Run>,
-    },
-    Image {
-        id: String,
-        alt: String,
-    },
-    PendingImage {
-        id: String,
-        alt: String,
-    },
-    Rule,
-}
+// The apps render blocks of these kinds:
+//   {"kind": "text", "text", "style", "runs"?}  style: paragraph, heading, code, quote, table_row
+//   {"kind": "image" | "pending_image", "id", "alt"}
+//   {"kind": "rule"}
+// A run is {"text", "href"?, "bold"?, "italic"?, "code"?, "strike"?}. Absent flags are false.
 
-#[derive(Clone, Default, PartialEq, Serialize)]
-pub(crate) struct RunStyle {
-    #[serde(skip_serializing_if = "Option::is_none")]
+#[derive(Clone, Default, PartialEq)]
+struct RunStyle {
     href: Option<String>,
-    #[serde(skip_serializing_if = "is_false")]
     bold: bool,
-    #[serde(skip_serializing_if = "is_false")]
     italic: bool,
-    #[serde(skip_serializing_if = "is_false")]
     code: bool,
-    #[serde(skip_serializing_if = "is_false")]
     strike: bool,
 }
 
-#[derive(Serialize)]
-pub(crate) struct Run {
+struct Run {
     text: String,
-    #[serde(flatten)]
     style: RunStyle,
 }
 
-fn is_false(value: &bool) -> bool {
-    !value
+impl Run {
+    fn json(&self) -> Value {
+        let style = &self.style;
+        let mut run = json!({"text": self.text});
+        if let Some(href) = &style.href {
+            run["href"] = json!(href);
+        }
+        for (flag, set) in [
+            ("bold", style.bold),
+            ("italic", style.italic),
+            ("code", style.code),
+            ("strike", style.strike),
+        ] {
+            if set {
+                run[flag] = json!(true);
+            }
+        }
+        run
+    }
 }
 
 pub(crate) fn resolve(client: &Client, plan: &Value) -> Value {
@@ -69,13 +64,9 @@ pub(crate) fn resolve(client: &Client, plan: &Value) -> Value {
                             return None;
                         }
                         let location = response.headers().get("location")?.to_str().ok()?;
-                        let url = Url::parse(location).ok()?;
-                        Some((
-                            url.path_segments()?
-                                .find(|segment| is_uuid(segment))?
-                                .to_owned(),
-                            id,
-                        ))
+                        let url: Uri = location.parse().ok()?;
+                        let media_id = url.path().split('/').find(|segment| is_uuid(segment))?;
+                        Some((media_id.to_owned(), id))
                     })
                 })
                 .collect();
@@ -109,13 +100,13 @@ fn is_image(attachment: &Value) -> bool {
 }
 
 pub(crate) struct Images<'a> {
-    site: &'a Url,
+    site: &'a str,
     attachments: Vec<&'a Value>,
     pending: BTreeSet<String>,
 }
 
 impl<'a> Images<'a> {
-    pub fn new(site: &'a Url, attachments: &'a [Value]) -> Self {
+    pub fn new(site: &'a str, attachments: &'a [Value]) -> Self {
         Self {
             site,
             attachments: attachments
@@ -126,7 +117,7 @@ impl<'a> Images<'a> {
         }
     }
 
-    pub fn blocks(&mut self, body: &Value) -> Vec<Block> {
+    pub fn blocks(&mut self, body: &Value) -> Value {
         let mut writer = Writer {
             blocks: Vec::new(),
             runs: Vec::new(),
@@ -141,7 +132,7 @@ impl<'a> Images<'a> {
             writer.node(body, 0);
         }
         writer.flush();
-        writer.blocks
+        Value::Array(writer.blocks)
     }
 
     pub fn plan(&self) -> Value {
@@ -159,7 +150,7 @@ impl<'a> Images<'a> {
 }
 
 struct Writer<'a, 'b> {
-    blocks: Vec<Block>,
+    blocks: Vec<Value>,
     runs: Vec<Run>,
     images: &'a mut Images<'b>,
     style: &'static str,
@@ -199,15 +190,12 @@ impl Writer<'_, '_> {
         if runs.is_empty() {
             return;
         }
-        let text = runs.iter().map(|run| run.text.as_str()).collect();
-        if runs.len() == 1 && runs[0].style == RunStyle::default() {
-            runs.clear();
+        let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+        let mut block = json!({"kind": "text", "text": text, "style": self.style});
+        if runs.len() > 1 || runs[0].style != RunStyle::default() {
+            block["runs"] = runs.iter().map(Run::json).collect();
         }
-        self.blocks.push(Block::Text {
-            text,
-            style: self.style,
-            runs,
-        });
+        self.blocks.push(block);
     }
 
     fn children(&mut self, node: &Value, depth: usize) {
@@ -244,10 +232,7 @@ impl Writer<'_, '_> {
                     self.push(text, style);
                 }
             }
-            Some("hardBreak") => self.plain(
-                "
-",
-            ),
+            Some("hardBreak") => self.plain("\n"),
             Some("mention") => {
                 let attrs = &node["attrs"];
                 let text = attrs["text"]
@@ -297,7 +282,7 @@ impl Writer<'_, '_> {
             }
             Some("rule") => {
                 self.flush();
-                self.blocks.push(Block::Rule);
+                self.blocks.push(json!({"kind": "rule"}));
             }
             Some("heading" | "codeBlock") => {
                 self.flush();
@@ -437,50 +422,54 @@ impl Writer<'_, '_> {
                     .then(|| first["id"].as_str())
                     .flatten()
             });
-        let display = alt.unwrap_or("Embedded media").to_owned();
-        let block = match target {
-            Some(id) => Block::Image {
-                id: id.into(),
-                alt: display,
-            },
+        let (kind, id) = match target {
+            Some(id) => ("image", id),
             None if is_uuid(id) && attachments.iter().any(|a| !a["mediaId"].is_string()) => {
                 self.images.pending.insert(id.to_owned());
-                Block::PendingImage {
-                    id: id.into(),
-                    alt: display,
-                }
+                ("pending_image", id)
             }
             None => return,
         };
-        self.blocks.push(block);
+        let alt = alt.unwrap_or("Embedded media");
+        self.blocks
+            .push(json!({"kind": kind, "id": id, "alt": alt}));
     }
 }
 
-fn web_url(site: &Url, href: &str) -> Option<String> {
-    let candidate = if href.starts_with('/') && !href.starts_with("//") {
-        site.join(href)
+/// Returns an absolute HTTP or HTTPS address without credentials, or None for other links.
+fn web_url(site: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    let absolute = if href.starts_with('/') && !href.starts_with("//") {
+        format!("{site}{href}")
     } else {
-        Url::parse(href)
+        href.to_owned()
+    };
+    // Encode characters that browsers accept but URI parsers reject, such as spaces.
+    let mut encoded = String::with_capacity(absolute.len());
+    for byte in absolute.bytes() {
+        if byte <= b' ' || byte >= 0x7f || br#""<>\^`{|}"#.contains(&byte) {
+            encoded.push_str(&format!("%{byte:02X}"));
+        } else {
+            encoded.push(byte as char);
+        }
     }
-    .ok()?;
-    (matches!(candidate.scheme(), "http" | "https")
-        && candidate.host_str().is_some()
-        && candidate.username().is_empty()
-        && candidate.password().is_none())
-    .then(|| candidate.to_string())
+    let uri: Uri = encoded.parse().ok()?;
+    crate::uri_host(&uri).map(|_| encoded)
 }
 
-fn profile_url(site: &Url, account: &str) -> Option<String> {
+fn profile_url(site: &str, account: &str) -> Option<String> {
     if account.is_empty() || account == "." || account == ".." {
         return None;
     }
-    let mut profile = site.join("jira/people/").ok()?;
-    profile
-        .path_segments_mut()
-        .ok()?
-        .pop_if_empty()
-        .push(account);
-    Some(profile.into())
+    let mut profile = format!("{site}/jira/people/");
+    for byte in account.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte) {
+            profile.push(byte as char);
+        } else {
+            profile.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(profile)
 }
 
 fn trim_url_end(token: &str) -> &str {

@@ -7,30 +7,30 @@ mod workflows;
 mod worklogs;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::Deserialize;
+use jiff::{tz::TimeZone, Timestamp};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::sync::Mutex;
 use std::time::Duration;
-use ureq::http::Response;
+use ureq::http::{Response, Uri};
 use ureq::{Agent, Body};
-use url::Url;
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Deserialize)]
 pub struct Settings {
     site: String,
     email: String,
     token: String,
     board: u64,
-    #[serde(default)]
     cloud_id: String,
 }
 
 pub struct Client {
-    site: Url,
-    api: Url,
+    /// Site origin without a trailing slash, such as `https://team.atlassian.net`.
+    site: String,
+    /// API base without a trailing slash. Scoped tokens use the Atlassian API gateway.
+    api: String,
     authorization: String,
     board: u64,
     http: Agent,
@@ -53,23 +53,29 @@ struct Fields {
 
 impl Client {
     pub fn from_json(settings: &str) -> Result<Self> {
-        Self::new(serde_json::from_str(settings).map_err(|_| "Invalid connection settings.")?)
+        let invalid = "Invalid connection settings.";
+        let data: Value = serde_json::from_str(settings).map_err(|_| invalid)?;
+        let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
+        Self::new(Settings {
+            site: text("site"),
+            email: text("email"),
+            token: text("token"),
+            board: data["board"].as_u64().ok_or(invalid)?,
+            cloud_id: text("cloud_id"),
+        })
     }
 
     pub fn new(settings: Settings) -> Result<Self> {
-        let site = Url::parse(settings.site.trim())
+        let uri: Uri = settings
+            .site
+            .trim()
+            .parse()
             .map_err(|_| "Enter a Jira Cloud site URL, such as https://team.atlassian.net.")?;
-        let valid_site = site.scheme() == "https"
-            && site
-                .host_str()
-                .is_some_and(|host| host.ends_with(".atlassian.net"))
-            && site.username().is_empty()
-            && site.password().is_none()
-            && site.port().is_none();
-        if !valid_site {
-            return Err("Enter the HTTPS address of your Jira Cloud site.".into());
-        }
-        let site = Url::parse(&site.origin().ascii_serialization()).map_err(|e| e.to_string())?;
+        let host = uri_host(&uri)
+            .filter(|host| host.ends_with(".atlassian.net"))
+            .filter(|_| uri.scheme_str() == Some("https") && uri.port().is_none())
+            .ok_or("Enter the HTTPS address of your Jira Cloud site.")?;
+        let site = format!("https://{host}");
         let email = settings.email.trim();
         let token = settings.token.trim();
         if email.is_empty() || token.is_empty() || settings.board == 0 {
@@ -82,8 +88,7 @@ impl Client {
             if !is_uuid(cloud_id) {
                 return Err("Enter a valid Cloud ID for a scoped API token.".into());
             }
-            Url::parse(&format!("https://api.atlassian.com/ex/jira/{cloud_id}/"))
-                .map_err(|e| e.to_string())?
+            format!("https://api.atlassian.com/ex/jira/{cloud_id}")
         };
         let config = Agent::config_builder()
             .http_status_as_error(false)
@@ -144,6 +149,7 @@ impl Client {
                 }
                 Ok(saved)
             }
+            "comment" => self.comment(issue_key(data)?, data),
             "download" => self.download(data),
             "download_all" => self.download_all(data),
             "preview" => self.cached(format!("preview:{}", string(data, "id")?), || {
@@ -166,6 +172,7 @@ impl Client {
         Ok(value)
     }
 
+    /// Sends a request to a path relative to the API base. ureq percent-encodes the query.
     fn send(
         &self,
         method: &str,
@@ -173,33 +180,33 @@ impl Client {
         query: &[(&str, &str)],
         payload: Option<Value>,
     ) -> Result<Response<Body>> {
-        let mut url = self.api.join(path).map_err(|_| "Invalid Jira API path.")?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query.iter().copied());
-        }
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
-            return fixture(method, &url, payload);
+            return fixture(method, &format!("/{path}"), query, payload);
         }
+        let url = format!("{}/{path}", self.api);
+        let query = query.iter().copied();
         let response = match method {
             "GET" => self
                 .http
-                .get(url.as_str())
+                .get(&url)
+                .query_pairs(query)
                 .header("Authorization", &self.authorization)
                 .header("Accept", "application/json")
                 .call(),
-            "PUT" => self
-                .http
-                .put(url.as_str())
-                .header("Authorization", &self.authorization)
-                .header("Accept", "application/json")
-                .send_json(payload.unwrap_or(Value::Null)),
-            "POST" => self
-                .http
-                .post(url.as_str())
-                .header("Authorization", &self.authorization)
-                .header("Accept", "application/json")
-                .send_json(payload.unwrap_or(Value::Null)),
+            "PUT" | "POST" => {
+                let request = if method == "PUT" {
+                    self.http.put(&url)
+                } else {
+                    self.http.post(&url)
+                };
+                request
+                    .query_pairs(query)
+                    .header("Authorization", &self.authorization)
+                    .header("Accept", "application/json")
+                    .content_type("application/json")
+                    .send(payload.unwrap_or(Value::Null).to_string())
+            }
             _ => return Err("Invalid Jira request method.".into()),
         };
         response.map_err(|_| "Could not reach Jira. Check your connection and try again.".into())
@@ -212,19 +219,15 @@ impl Client {
         query: &[(&str, &str)],
         payload: Option<Value>,
     ) -> Result<Value> {
-        let mut response = self.send(method, path, query, payload)?;
+        let response = self.send(method, path, query, payload)?;
         if !response.status().is_success() {
             return Err(api_error(response));
         }
         if response.status().as_u16() == 204 {
             return Ok(Value::Null);
         }
-        response
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_json()
-            .map_err(|_| "Jira returned an unreadable response.".into())
+        read_json(response, 32 * 1024 * 1024)
+            .ok_or_else(|| "Jira returned an unreadable response.".into())
     }
 
     fn field_map(&self) -> Result<Fields> {
@@ -406,41 +409,32 @@ impl Client {
     }
 
     fn detail(&self, key: &str) -> Result<Value> {
-        let fields = self.field_map()?;
-        let mut columns = vec![
-            "summary",
-            "description",
-            "comment",
-            "attachment",
-            "fixVersions",
-            "assignee",
-            "reporter",
-            "priority",
-            "status",
-        ];
-        for custom in [
-            &fields.sprint,
-            &fields.points,
-            &fields.customer,
-            &fields.merged,
-        ] {
-            columns.extend(custom.as_deref());
-        }
         let path = format!("rest/api/3/issue/{key}");
-        let issue = self.json("GET", &path, &[("fields", &columns.join(","))], None)?;
+        // Only the comment resource reports reply threads, so load it alongside the issue.
+        let (issue, comments) = std::thread::scope(|scope| {
+            let comments = scope.spawn(|| self.comments(&path));
+            let issue = self.issue_fields(&path);
+            let comments = comments
+                .join()
+                .unwrap_or_else(|_| Err("Could not load Jira comments.".into()));
+            (issue, comments)
+        });
+        let ((issue, fields), comments) = (issue?, comments?);
         let data = &issue["fields"];
-        let comments = self.comments(&path, &data["comment"])?;
         let attachments = data["attachment"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut images = media::Images::new(&self.site, attachments);
         let description = images.blocks(&data["description"]);
-        let comments: Vec<_> = comments
-            .iter()
-            .map(|comment| {
+        let comments: Vec<_> = threads(&comments)
+            .into_iter()
+            .map(|(comment, thread)| {
+                let author = &comment["author"];
                 json!({
-                    "author": comment["author"]["displayName"], "created": comment["created"],
+                    "id": comment["id"], "thread": thread, "reply": comment["id"] != thread,
+                    "author": author["displayName"], "author_id": author["accountId"],
+                    "created": comment["created"].as_str().and_then(timestamp).map(Timestamp::as_millisecond),
                     "blocks": images.blocks(&comment["body"])
                 })
             })
@@ -449,7 +443,7 @@ impl Client {
         Ok(json!({
             "key": key, "summary": data["summary"], "status": data["status"]["name"],
             "priority": priority,
-            "url": self.site.join(&format!("browse/{key}")).map_err(|e| e.to_string())?.as_str(),
+            "url": format!("{}/browse/{key}", self.site),
             "description": description,
             "comments": comments,
             "inline_media": images.plan(),
@@ -469,34 +463,44 @@ impl Client {
         }))
     }
 
-    fn comments(&self, issue_path: &str, embedded: &Value) -> Result<Vec<Value>> {
+    fn issue_fields(&self, path: &str) -> Result<(Value, Fields)> {
+        let fields = self.field_map()?;
+        let mut columns = vec![
+            "summary",
+            "description",
+            "attachment",
+            "fixVersions",
+            "assignee",
+            "reporter",
+            "priority",
+            "status",
+        ];
+        for custom in [
+            &fields.sprint,
+            &fields.points,
+            &fields.customer,
+            &fields.merged,
+        ] {
+            columns.extend(custom.as_deref());
+        }
+        let issue = self.json("GET", path, &[("fields", &columns.join(","))], None)?;
+        Ok((issue, fields))
+    }
+
+    fn comments(&self, issue_path: &str) -> Result<Vec<Value>> {
         let path = format!("{issue_path}/comment");
         let mut comments = Vec::new();
-        // An embedded page can be partial. Keep it when it starts at zero and
-        // continue at the first unread comment using Jira's pagination.
-        let mut embedded = (embedded["startAt"].as_u64().unwrap_or(0) == 0)
-            .then_some(embedded)
-            .filter(|page| {
-                page["comments"].as_array().is_some_and(|comments| {
-                    !comments.is_empty() || page["total"].as_u64() == Some(0)
-                })
-            });
         loop {
-            let fetched;
-            let page = if let Some(page) = embedded.take() {
-                page
-            } else {
-                fetched = self.json(
-                    "GET",
-                    &path,
-                    &[
-                        ("startAt", &comments.len().to_string()),
-                        ("maxResults", "100"),
-                    ],
-                    None,
-                )?;
-                &fetched
-            };
+            let page = self.json(
+                "GET",
+                &path,
+                &[
+                    ("startAt", &comments.len().to_string()),
+                    ("maxResults", "100"),
+                    ("orderBy", "created"),
+                ],
+                None,
+            )?;
             let values = page["comments"]
                 .as_array()
                 .ok_or("Jira returned an unreadable comment list.")?;
@@ -645,8 +649,12 @@ impl Client {
             return Err("Enter a duration such as 30m or 1h 15m.".into());
         }
         let mut worklog = json!({"timeSpent": duration});
-        if let Some(started) = data["started"].as_str().filter(|value| !value.is_empty()) {
-            worklog["started"] = json!(started);
+        if let Some(started) = data["started"].as_i64() {
+            // Jira expects a local time with a numeric offset, such as 2026-11-30T09:00:00.000+0100.
+            let started = Timestamp::from_millisecond(started)
+                .map_err(|_| "Enter a valid start time.")?
+                .to_zoned_datetime(TimeZone::system());
+            worklog["started"] = json!(started.strftime("%Y-%m-%dT%H:%M:%S%.3f%z").to_string());
         }
         if let Some(comment) = data["comment"]
             .as_str()
@@ -660,6 +668,54 @@ impl Client {
             &format!("rest/api/3/issue/{key}/worklog"),
             &[("adjustEstimate", "leave")],
             Some(worklog),
+        )
+    }
+
+    /// Adds a comment. A reply names its thread's top-level comment and mentions
+    /// the person it answers, as Jira's own Reply action does.
+    fn comment(&self, key: &str, data: &Value) -> Result<Value> {
+        let text = string(data, "text")?.trim();
+        if text.is_empty() {
+            return Err("Enter a comment.".into());
+        }
+        let mut body = document(text);
+        if let Some(account) = data["mention"]["id"].as_str().filter(|id| !id.is_empty()) {
+            let name = data["mention"]["name"].as_str().unwrap_or("User");
+            let mention =
+                json!({"type": "mention", "attrs": {"id": account, "text": format!("@{name}")}});
+            if let Some(first) = body
+                .pointer_mut("/content/0/content")
+                .and_then(Value::as_array_mut)
+            {
+                first.splice(0..0, [mention, json!({"type": "text", "text": " "})]);
+            }
+        }
+        let thread = match data["thread"].as_str() {
+            Some(id) => Some(id.parse::<u64>().map_err(|_| "Invalid comment thread.")?),
+            None => None,
+        };
+        let mut payload = json!({"body": body});
+        if let Some(thread) = thread {
+            payload["parentId"] = json!(thread);
+        }
+        let path = format!("rest/api/3/issue/{key}/comment");
+        let created = self.json("POST", &path, &[], Some(payload))?;
+        self.cache.remove(&format!("issue:{key}"));
+        let Some(thread) = thread else {
+            return Ok(json!({"reply": false, "threaded": false}));
+        };
+        // Report whether Jira attached the reply, so the app can explain a top-level result.
+        let mut parent = created["parentId"].clone();
+        if parent.is_null() {
+            if let Some(id) = created["id"].as_str() {
+                parent = self
+                    .json("GET", &format!("{path}/{id}"), &[], None)
+                    .map(|comment| comment["parentId"].clone())
+                    .unwrap_or_default();
+            }
+        }
+        Ok(
+            json!({"reply": true, "threaded": comment_id(&parent).as_deref() == Some(&thread.to_string())}),
         )
     }
 
@@ -737,14 +793,19 @@ fn with_board_fields(mut detail: Value, row: &Value) -> Value {
     detail
 }
 
-fn api_error(mut response: Response<Body>) -> String {
-    let code = response.status().as_u16();
-    let data: Value = response
+fn read_json(mut response: Response<Body>, limit: u64) -> Option<Value> {
+    let bytes = response
         .body_mut()
         .with_config()
-        .limit(64 * 1024)
-        .read_json()
-        .unwrap_or(Value::Null);
+        .limit(limit)
+        .read_to_vec()
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn api_error(response: Response<Body>) -> String {
+    let code = response.status().as_u16();
+    let data = read_json(response, 64 * 1024).unwrap_or_default();
     let mut messages: Vec<&str> = data["errorMessages"]
         .as_array()
         .into_iter()
@@ -782,6 +843,67 @@ fn document(text: &str) -> Value {
             json!({"type": "paragraph", "content": [{"type": "text", "text": line}]})
         }
     }).collect::<Vec<_>>()})
+}
+
+/// Orders comments as Jira shows them: each top-level comment followed by its replies.
+/// Jira threads are one level deep, so a reply joins the thread of its top-level ancestor.
+/// Returns each comment with the ID of its thread's top-level comment.
+fn threads(comments: &[Value]) -> Vec<(&Value, String)> {
+    let parents: HashMap<String, Option<String>> = comments
+        .iter()
+        .filter_map(|c| Some((comment_id(&c["id"])?, comment_id(&c["parentId"]))))
+        .collect();
+    let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
+    for comment in comments {
+        let Some(mut root) = comment_id(&comment["id"]) else {
+            continue;
+        };
+        // A missing parent, such as a deleted comment, leaves the reply at the top level.
+        for _ in 0..16 {
+            match parents.get(&root) {
+                Some(Some(parent)) if parents.contains_key(parent) => root = parent.clone(),
+                _ => break,
+            }
+        }
+        let is_root = comment_id(&comment["id"]).as_ref() == Some(&root);
+        match groups.iter_mut().find(|(id, _)| *id == root) {
+            Some((_, members)) if is_root => members.insert(0, comment),
+            Some((_, members)) => members.push(comment),
+            None => groups.push((root, vec![comment])),
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|(root, members)| members.into_iter().map(move |c| (c, root.clone())))
+        .collect()
+}
+
+/// Jira returns comment IDs as strings and parent IDs as numbers.
+fn comment_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(id) if !id.is_empty() => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// Parses Jira timestamps such as 2026-11-30T09:00:00.000+0100.
+fn timestamp(value: &str) -> Option<Timestamp> {
+    value.parse().ok()
+}
+
+/// Returns the lowercase host of an HTTP or HTTPS address without credentials.
+pub fn site_host(site: &str) -> Option<String> {
+    uri_host(&site.trim().parse().ok()?)
+}
+
+fn uri_host(uri: &Uri) -> Option<String> {
+    let authority = uri.authority()?;
+    let host = authority.host();
+    (matches!(uri.scheme_str(), Some("http" | "https"))
+        && !host.is_empty()
+        && !authority.as_str().contains('@'))
+    .then(|| host.to_ascii_lowercase())
 }
 
 fn field<'a>(data: &'a Value, id: &Option<String>) -> &'a Value {

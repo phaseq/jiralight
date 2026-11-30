@@ -1,5 +1,5 @@
-use crate::{Client, Result};
-use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Utc};
+use crate::{timestamp, Client, Result};
+use jiff::{tz::Offset, Timestamp, ZonedDateTime};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -13,43 +13,36 @@ pub(crate) struct Worklogs {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Day {
-    start: i64,
-    end: i64,
+    start: Timestamp,
+    end: Timestamp,
 }
 
 impl Day {
     #[cfg(test)]
     pub(crate) fn fixture(start: &str, end: &str) -> Self {
         Self {
-            start: parse_started(start).unwrap(),
-            end: parse_started(end).unwrap(),
+            start: timestamp(start).unwrap(),
+            end: timestamp(end).unwrap(),
         }
     }
 
     pub fn current() -> Result<Self> {
-        let today = Local::now().date_naive();
-        let tomorrow = today.succ_opt().ok_or("Could not find tomorrow's date.")?;
+        let today = ZonedDateTime::now();
+        let start = today.start_of_day().map_err(|e| e.to_string())?;
+        let end = today
+            .date()
+            .tomorrow()
+            .and_then(|date| date.to_zoned_datetime(today.time_zone().clone()))
+            .map_err(|e| e.to_string())?;
         Ok(Self {
-            start: first_local_instant(today)?,
-            end: first_local_instant(tomorrow)?,
+            start: start.timestamp(),
+            end: end.timestamp(),
         })
     }
 
     pub fn until(self) -> i64 {
-        (self.end - Utc::now().timestamp_millis()).max(1)
+        (self.end.as_millisecond() - Timestamp::now().as_millisecond()).max(1)
     }
-}
-
-fn first_local_instant(date: NaiveDate) -> Result<i64> {
-    let midnight = date.and_hms_opt(0, 0, 0).ok_or("Invalid local date.")?;
-    // Use the earliest side of an overlap and the first valid time after a gap.
-    for minute in 0..=24 * 60 {
-        let local = midnight + chrono::TimeDelta::minutes(minute);
-        if let Some(time) = Local.from_local_datetime(&local).earliest() {
-            return Ok(time.timestamp_millis());
-        }
-    }
-    Err("Could not find the start of this local day.".into())
 }
 
 impl Worklogs {
@@ -116,12 +109,12 @@ impl Worklogs {
 fn search_issues(client: &Client, day: Day) -> Result<BTreeSet<String>> {
     // JQL exposes calendar dates for worklogs. Cover time zone differences in
     // the search and use exact local-midnight instants when counting worklogs.
-    let first = DateTime::from_timestamp_millis(day.start)
-        .and_then(|date| date.date_naive().checked_sub_days(Days::new(1)))
-        .ok_or("Invalid worklog window.")?;
-    let last = DateTime::from_timestamp_millis(day.end)
-        .and_then(|date| date.date_naive().checked_add_days(Days::new(1)))
-        .ok_or("Invalid worklog window.")?;
+    let first = Offset::UTC.to_datetime(day.start).date().yesterday();
+    let last = Offset::UTC.to_datetime(day.end).date().tomorrow();
+    let (first, last) = (
+        first.map_err(|e| e.to_string())?,
+        last.map_err(|e| e.to_string())?,
+    );
     let dates = format!(r#"worklogDate >= "{first}" AND worklogDate <= "{last}""#);
     let preferred = format!("worklogAuthor = currentUser() AND {dates}");
     match search_candidates(client, &preferred) {
@@ -163,8 +156,8 @@ fn search_candidates(client: &Client, jql: &str) -> Result<BTreeSet<String>> {
 
 fn issue_total(client: &Client, issue: &str, account: &str, day: Day) -> Result<u64> {
     let path = format!("rest/api/3/issue/{issue}/worklog");
-    let lower = day.start.saturating_sub(1).to_string();
-    let upper = day.end.to_string();
+    let lower = (day.start.as_millisecond() - 1).to_string();
+    let upper = day.end.as_millisecond().to_string();
     let mut total = 0u64;
     let mut offset = 0;
     let mut seen = HashSet::new();
@@ -197,7 +190,7 @@ fn issue_total(client: &Client, issue: &str, account: &str, day: Day) -> Result<
             }
             let started = log["started"]
                 .as_str()
-                .and_then(parse_started)
+                .and_then(timestamp)
                 .ok_or("Jira returned an invalid worklog date.")?;
             if (day.start..day.end).contains(&started) {
                 let seconds = log["timeSpentSeconds"]
@@ -218,13 +211,6 @@ fn issue_total(client: &Client, issue: &str, account: &str, day: Day) -> Result<
             return Err("Jira repeated a worklog page.".into());
         }
     }
-}
-
-fn parse_started(value: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(value)
-        .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z"))
-        .ok()
-        .map(|date| date.timestamp_millis())
 }
 
 fn format_time(seconds: u64) -> String {

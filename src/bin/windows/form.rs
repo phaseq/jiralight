@@ -9,8 +9,21 @@ use super::{instance, text, wide};
 
 pub(super) enum Input {
     Text(String),
+    /// Several lines of text, such as a comment. Enter starts a new line.
+    Multiline(String),
     Secret(String),
     Choice(Vec<String>),
+}
+
+impl Input {
+    /// Row height in dialog units.
+    fn height(&self) -> i32 {
+        if matches!(self, Input::Multiline(_)) {
+            72
+        } else {
+            17
+        }
+    }
 }
 pub(super) enum Answer {
     Text(String),
@@ -35,7 +48,8 @@ pub(super) fn show(
         button,
         answers: None,
     };
-    let template = template(title, fields.len());
+    let rows: i32 = fields.iter().map(|Field(_, input)| input.height()).sum();
+    let template = template(title, rows);
     unsafe {
         DialogBoxIndirectParamW(
             instance(),
@@ -48,7 +62,7 @@ pub(super) fn show(
     form.answers
 }
 
-fn template(title: &str, count: usize) -> Vec<u32> {
+fn template(title: &str, rows: i32) -> Vec<u32> {
     let mut words = Vec::new();
     for value in [
         WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32,
@@ -56,7 +70,7 @@ fn template(title: &str, count: usize) -> Vec<u32> {
     ] {
         words.extend([value as u16, (value >> 16) as u16]);
     }
-    words.extend([0, 0, 0, 304, (31 + count * 17) as u16, 0, 0]);
+    words.extend([0, 0, 0, 304, (31 + rows) as u16, 0, 0]);
     words.extend(wide(title));
     if words.len() % 2 != 0 {
         words.push(0);
@@ -78,8 +92,8 @@ unsafe extern "system" fn proc(
     if message == WM_INITDIALOG {
         SetWindowLongPtrW(window, GWLP_USERDATA, lparam);
         let form = &*(lparam as *const Form);
+        let mut y = 8;
         for (index, Field(label, input)) in form.fields.iter().enumerate() {
-            let y = 8 + index as i32 * 17;
             control(window, "STATIC", label, 0, -1, [9, y + 2, 94, 12]);
             let id = (index + 100) as i32;
             match input {
@@ -99,6 +113,13 @@ unsafe extern "system" fn proc(
                     );
                     SendMessageW(edit, EM_LIMITTEXT, 8192, 0);
                 }
+                Input::Multiline(value) => {
+                    let multiline = ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
+                    let style = WS_TABSTOP | WS_BORDER | WS_VSCROLL | multiline as u32;
+                    let edit = control(window, "EDIT", value, style, id, [106, y, 188, 66]);
+                    // Jira accepts up to 32,767 characters in a comment.
+                    SendMessageW(edit, EM_LIMITTEXT, 32767, 0);
+                }
                 Input::Choice(values) => {
                     let combo = control(
                         window,
@@ -114,8 +135,9 @@ unsafe extern "system" fn proc(
                     SendMessageW(combo, CB_SETCURSEL, 0, 0);
                 }
             }
+            y += input.height();
         }
-        let y = 10 + form.fields.len() as i32 * 17;
+        let y = y + 2;
         control(
             window,
             "BUTTON",

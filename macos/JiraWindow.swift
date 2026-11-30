@@ -14,7 +14,6 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private let today = NSTextField(labelWithString: "Today · —")
     private let worklogQueue = DispatchQueue(label: "Jira worklog totals", qos: .utility)
     private var worklogTicket = UUID()
-    private var rollover: Timer?
     private let workflowQueue = DispatchQueue(label: "Jira workflow lookup", qos: .utility)
     private var workflowTicket = UUID()
     private var workflowPending: ArraySlice<JSONObject> = []
@@ -60,8 +59,12 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     func applicationDidFinishLaunching(_ notification: Notification) {
         makeMenu()
         layout()
-        NotificationCenter.default.addObserver(self, selector: #selector(worklogTimeZoneChanged),
-                                               name: .NSSystemTimeZoneDidChange, object: nil)
+        // The daily total starts over at local midnight and when the time zone changes.
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.refreshToday(reset: true)
+            }
+        }
         window.title = "JiraLight"
         window.minSize = NSSize(width: 825, height: 465)
         window.center()
@@ -521,7 +524,8 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         live.isEnabled = selected
     }
 
-    private func loadDetail() {
+    private func loadDetail(keepingPosition: Bool = false) {
+        let position = keepingPosition ? detailScroll.contentView.bounds.origin : nil
         let ticket = UUID()
         detailTicket = ticket
         detailRequest?.cancel()
@@ -530,7 +534,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             return
         }
         if let cached = (try? connection.run("cached_detail", issue)) as? JSONObject {
-            showDetail(cached, ticket: ticket)
+            showDetail(cached, ticket: ticket, position: position)
             return
         }
         resetDetail()
@@ -542,7 +546,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 guard let self, self.detailTicket == ticket, self.connection === connection else { return }
                 switch result {
                 case .success(let value):
-                    if let issue = value as? JSONObject { self.showDetail(issue, ticket: ticket) }
+                    if let issue = value as? JSONObject { self.showDetail(issue, ticket: ticket, position: position) }
                 case .failure(let error):
                     self.resetDetail(error.localizedDescription)
                 }
@@ -615,19 +619,32 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         detail.setCustomSpacing(18, after: grid)
     }
 
-    private func commentGroup(author: String, timestamp: String) -> NSStackView {
+    private func commentGroup(_ comment: JSONObject) -> NSStackView {
         let group = NSStackView()
         group.orientation = .vertical
         group.alignment = .leading
         group.spacing = 5
-        group.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 10, right: 0)
+        // Replies sit below the comment that starts their thread, as in Jira.
+        let indent: CGFloat = comment["reply"] as? Bool == true ? 24 : 0
+        group.edgeInsets = NSEdgeInsets(top: 0, left: indent, bottom: 10, right: 0)
         detail.addArrangedSubview(group)
         group.widthAnchor.constraint(equalTo: detail.widthAnchor, constant: -36).isActive = true
 
         group.setCustomSpacing(9, after: divider(in: group))
-        detailText(author, style: .systemFont(ofSize: 13, weight: .semibold), in: group)
-        if !timestamp.isEmpty {
-            detailText(timestamp, style: .systemFont(ofSize: 11), color: .secondaryLabelColor, in: group)
+        let author = comment["author"] as? String ?? "Unknown author"
+        let name = wrappingLabel(author, style: .systemFont(ofSize: 13, weight: .semibold))
+        let reply = ItemButton(title: "Reply", target: self, action: #selector(replyToComment(_:)))
+        reply.item = comment
+        reply.isBordered = false
+        reply.contentTintColor = .linkColor
+        reply.setAccessibilityLabel("Reply to \(author)")
+        let header = horizontal([name, NSView(), reply])
+        group.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: group.widthAnchor, constant: -indent).isActive = true
+        if let created = comment["created"] as? NSNumber {
+            let date = Date(timeIntervalSince1970: created.doubleValue / 1000)
+            detailText(date.formatted(date: .abbreviated, time: .shortened), style: .systemFont(ofSize: 11),
+                       color: .secondaryLabelColor, in: group)
         }
         if let header = group.arrangedSubviews.last { group.setCustomSpacing(8, after: header) }
         return group
@@ -643,7 +660,7 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         detailText(issue["summary"] as? String ?? "", style: .systemFont(ofSize: 22, weight: .semibold))
     }
 
-    private func showDetail(_ issue: JSONObject, ticket: UUID) {
+    private func showDetail(_ issue: JSONObject, ticket: UUID, position: NSPoint? = nil) {
         resetDetail()
         showIssueHeader(issue)
         title("Description")
@@ -652,15 +669,26 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         showAttachments(issue["attachments"] as? [JSONObject] ?? [])
 
         let comments = issue["comments"] as? [JSONObject] ?? []
-        title(comments.isEmpty ? "Comments" : "Comments (\(comments.count))")
+        let add = button("Add Comment…", #selector(addComment))
+        sectionHeader(comments.isEmpty ? "Comments" : "Comments (\(comments.count))", action: add)
         if comments.isEmpty { detailText("No comments.", color: .secondaryLabelColor) }
         for comment in comments {
-            let author = comment["author"] as? String ?? "Unknown author"
-            let time = commentDate(comment["created"] as? String ?? "")
-            let group = commentGroup(author: author, timestamp: time)
+            let group = commentGroup(comment)
             showBlocks(comment["blocks"] as? [JSONObject] ?? [], empty: "Empty comment.", ticket: ticket, in: group)
         }
         if let plan = issue["inline_media"] as? JSONObject { resolveImages(plan, ticket: ticket) }
+        if let position {
+            detailScroll.documentView?.layoutSubtreeIfNeeded()
+            detailScroll.documentView?.scroll(position)
+        }
+    }
+
+    private func sectionHeader(_ text: String, action: NSButton) {
+        let label = wrappingLabel(text, style: .systemFont(ofSize: 15, weight: .semibold))
+        if let above = detail.arrangedSubviews.last { detail.setCustomSpacing(16, after: above) }
+        let row = horizontal([label, NSView(), action])
+        detail.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: detail.widthAnchor, constant: -36).isActive = true
     }
 
     private func showAttachments(_ attachments: [JSONObject]) {
@@ -669,26 +697,18 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             detailText("No attachments.", color: .secondaryLabelColor)
             return
         }
-        let title = wrappingLabel("Attachments (\(attachments.count))",
-                                  style: .systemFont(ofSize: 15, weight: .semibold))
         let bulk = button("Download All", #selector(downloadAll))
         bulk.isEnabled = !downloadingAll
         bulkButton = bulk
-        if let above = detail.arrangedSubviews.last { detail.setCustomSpacing(16, after: above) }
-        let actions = horizontal([title, NSView(), bulk])
-        detail.addArrangedSubview(actions)
-        actions.widthAnchor.constraint(equalTo: detail.widthAnchor, constant: -36).isActive = true
+        sectionHeader("Attachments (\(attachments.count))", action: bulk)
 
         for item in attachments {
-            guard let id = item["id"] as? String, let filename = item["name"] as? String else { continue }
-            let download = DownloadButton(title: filename, target: self, action: #selector(downloadAttachment(_:)))
-            download.attachmentID = id
-            download.filename = filename
+            guard item["id"] is String, let filename = item["name"] as? String else { continue }
+            let download = ItemButton(title: filename, target: self, action: #selector(downloadAttachment(_:)))
+            download.item = item
             download.bezelStyle = .rounded
             download.toolTip = filename
-            let size = (item["size"] as? NSNumber).map {
-                ByteCountFormatter.string(fromByteCount: $0.int64Value, countStyle: .file)
-            } ?? ""
+            let size = (item["size"] as? NSNumber)?.int64Value.formatted(.byteCount(style: .file)) ?? ""
             let metadata = wrappingLabel(size, style: .systemFont(ofSize: 11), color: .secondaryLabelColor)
             metadata.setContentCompressionResistancePriority(.required, for: .horizontal)
             download.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -696,15 +716,6 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             detail.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: detail.widthAnchor, constant: -36).isActive = true
         }
-    }
-
-    private func commentDate(_ source: String) -> String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let withFraction = iso.date(from: source)
-        iso.formatOptions = [.withInternetDateTime]
-        guard let date = withFraction ?? iso.date(from: source) else { return source }
-        return date.formatted(date: .abbreviated, time: .shortened)
     }
 
     private func showBlocks(_ blocks: [JSONObject], empty: String, ticket: UUID, in group: NSStackView? = nil) {
@@ -837,14 +848,15 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         }
     }
 
-    @objc private func downloadAttachment(_ sender: DownloadButton) {
+    @objc private func downloadAttachment(_ sender: ItemButton) {
+        guard let id = sender.item["id"] as? String, let filename = sender.item["name"] as? String else { return }
         let save = NSSavePanel()
-        save.nameFieldStringValue = URL(fileURLWithPath: sender.filename).lastPathComponent
+        save.nameFieldStringValue = URL(fileURLWithPath: filename).lastPathComponent
         save.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK, let url = save.url else { return }
             sender.isEnabled = false
-            self.setNotice("Downloading \(sender.filename)…")
-            self.request("download", ["id": sender.attachmentID, "path": url.path], on: self.downloads) { result in
+            self.setNotice("Downloading \(filename)…")
+            self.request("download", ["id": id, "path": url.path], on: self.downloads) { result in
                 sender.isEnabled = true
                 switch result {
                 case .success: self.setNotice("Saved \(url.lastPathComponent).")
@@ -913,27 +925,74 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         started.dateValue = Date()
         guard showForm("Log Work for \(key)", button: "Log Work",
                        fields: [("Time spent", time), ("Started", started), ("Comment", comment)]) else { return }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
-        mutate("worklog", ["key": key, "time": time.stringValue, "started": formatter.string(from: started.dateValue),
+        let milliseconds = Int64(started.dateValue.timeIntervalSince1970 * 1000)
+        mutate("worklog", ["key": key, "time": time.stringValue, "started": milliseconds,
                            "comment": comment.stringValue], message: "Work logged.", refreshBoard: false)
     }
 
-    @objc private func worklogTimeZoneChanged() { refreshToday(reset: true) }
+    @objc private func addComment() { comment(answering: nil) }
+
+    @objc private func replyToComment(_ sender: ItemButton) { comment(answering: sender.item) }
+
+    /// Adds a comment, or a reply that joins the answered comment's thread and mentions its author.
+    private func comment(answering target: JSONObject?) {
+        guard let key = selectedKey, !editingIssue else { return }
+        let author = target?["author"] as? String ?? "Unknown author"
+        let text = target == nil
+            ? composeComment(title: "Add Comment to \(key)", button: "Comment")
+            : composeComment(title: "Reply to \(author)", button: "Reply",
+                             note: "Jira mentions \(author) and adds your reply to the thread.")
+        guard let text else { return }
+        var args: JSONObject = ["key": key, "text": text]
+        if let target, let thread = target["thread"] as? String {
+            args["thread"] = thread
+            args["mention"] = ["id": target["author_id"] as? String ?? "", "name": author]
+        }
+        editingIssue = true
+        updateActions()
+        setNotice("Saving to Jira…")
+        request("comment", args) { [weak self] result in
+            guard let self else { return }
+            self.editingIssue = false
+            self.updateActions()
+            switch result {
+            case .success(let value):
+                let outcome = value as? JSONObject ?? [:]
+                let threaded = outcome["threaded"] as? Bool == true
+                self.setNotice(outcome["reply"] as? Bool != true ? "Comment added."
+                               : threaded ? "Reply added." : "Jira added your reply as a new comment.")
+                if self.selectedKey == key { self.loadDetail(keepingPosition: true) }
+            case .failure(let error):
+                self.setNotice(error.localizedDescription)
+                self.showError(error)
+            }
+        }
+    }
+
+    private func composeComment(title: String, button: String, note: String = "") -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = note
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 380, height: 150)
+        scroll.borderType = .bezelBorder
+        guard let editor = scroll.documentView as? NSTextView else { return nil }
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.font = .systemFont(ofSize: 13)
+        editor.setAccessibilityLabel("Comment")
+        alert.accessoryView = scroll
+        alert.window.initialFirstResponder = editor
+        return alert.runModal() == .alertFirstButtonReturn ? editor.string : nil
+    }
 
     private func refreshToday(reset: Bool = false) {
-        guard let connection else { return }
+        guard connection != nil else { return }
         let ticket = UUID()
         worklogTicket = ticket
         if reset { today.stringValue = "Today · —" }
-        rollover?.invalidate()
-        if let delay = (try? connection.run("today_rollover")) as? NSNumber {
-            rollover = Timer.scheduledTimer(withTimeInterval: delay.doubleValue / 1000 + 0.1,
-                                            repeats: false) { [weak self] _ in
-                self?.refreshToday(reset: true)
-            }
-        }
         request("today_work", on: worklogQueue) { [weak self] result in
             guard let self, self.worklogTicket == ticket else { return }
             switch result {
@@ -1233,9 +1292,9 @@ private final class TopAlignedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-private final class DownloadButton: NSButton {
-    var attachmentID = ""
-    var filename = ""
+/// A button for one attachment or comment in the issue details.
+private final class ItemButton: NSButton {
+    var item: JSONObject = [:]
 }
 
 private final class ImageHolder: NSStackView {

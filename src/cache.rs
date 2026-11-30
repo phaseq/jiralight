@@ -59,6 +59,16 @@ impl Cache {
         }
     }
 
+    /// Drops an entry after an edit that changes its content, such as a new comment.
+    pub fn remove(&self, key: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(index) = state.entries.iter().position(|entry| entry.key == key) {
+                let entry = state.entries.remove(index).expect("index is in range");
+                state.bytes -= entry.size();
+            }
+        }
+    }
+
     pub fn insert(&self, key: String, value: &Value, generation: u64) {
         let encoded = value.to_string();
         let size = key.capacity().saturating_add(encoded.len());

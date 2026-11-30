@@ -1,8 +1,13 @@
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
+/// Receives the method, the path below the API base, the query, and the JSON payload.
 pub(super) type Transport =
-    Box<dyn Fn(&str, &Url, Option<Value>) -> Result<Response<Body>> + Send + Sync>;
+    Box<dyn Fn(&str, &str, &[(&str, &str)], Option<Value>) -> Result<Response<Body>> + Send + Sync>;
+
+fn pairs<'a>(query: &[(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
+    query.iter().copied().collect()
+}
 
 const MEDIA_ID: &str = "1b9626e4-32a8-47b6-a662-4f4b15401f17";
 
@@ -41,19 +46,17 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
     let calls = std::sync::Arc::new(calls);
     let remaining = calls.clone();
     let mut client = mock_client();
-    client.fixture = Some(Box::new(move |method, url, payload| {
+    client.fixture = Some(Box::new(move |method, path, query, payload| {
         let expected = calls
             .lock()
             .unwrap()
             .pop_front()
             .expect("unexpected Jira request");
-        assert_eq!((method, url.path()), expected);
-        let query = url
-            .query_pairs()
-            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!((method, path), expected);
+        let query = pairs(query);
         let payload = payload.unwrap_or(Value::Null);
 
-        Ok(match url.path() {
+        Ok(match path {
             "/rest/agile/1.0/board/42/sprint" => reply(
                 200,
                 json!({"values": [
@@ -76,10 +79,10 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
             ),
             "/rest/software/1.0/board/42/sprint/7/issue" => {
                 assert_eq!(
-                    query.get("fields").unwrap(),
+                    query["fields"],
                     "summary,status,assignee,priority,customfield_8"
                 );
-                if let Some(token) = query.get("nextPageToken") {
+                if let Some(&token) = query.get("nextPageToken") {
                     assert_eq!(token, "second/+page");
                     reply(
                         200,
@@ -116,8 +119,16 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
                 reply(204, Value::Null)
             }
             "/rest/api/3/issue/EX-1/worklog" => {
-                assert_eq!(query.get("adjustEstimate").unwrap(), "leave");
+                assert_eq!(query["adjustEstimate"], "leave");
                 assert_eq!(payload["timeSpent"], "1h 15m");
+                // A local time with milliseconds and a numeric offset, as Jira requires.
+                let started = payload["started"].as_str().unwrap();
+                assert_eq!(started.len(), "2026-11-30T09:00:00.000+0100".len());
+                assert_eq!(&started[19..23], ".000");
+                assert_eq!(
+                    timestamp(started).map(Timestamp::as_millisecond),
+                    Some(1_796_025_600_000)
+                );
                 assert_eq!(
                     payload.pointer("/comment/content/0/content/0/text"),
                     Some(&json!("Implemented."))
@@ -161,7 +172,8 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
     client
         .call(
             "worklog",
-            &json!({"key": "EX-1", "time": "1h 15m", "comment": "Implemented."}),
+            &json!({"key": "EX-1", "time": "1h 15m", "comment": "Implemented.",
+                    "started": 1_796_025_600_000u64}),
         )
         .unwrap();
     assert!(remaining.lock().unwrap().is_empty());
@@ -181,36 +193,34 @@ fn detail_returns_before_inline_media_probes_and_preserves_partial_comments() {
     ]});
     let probe_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed_probes = probe_count.clone();
-    client.fixture = Some(Box::new(move |method, url, _| {
+    client.fixture = Some(Box::new(move |method, path, query, _| {
         assert_eq!(method, "GET");
-        let query = url
-            .query_pairs()
-            .collect::<std::collections::HashMap<_, _>>();
-        Ok(match url.path() {
-            "/rest/api/3/issue/EX-1" => reply(
-                200,
-                json!({"fields": {
-                    "description": body, "summary": "Example", "customfield_101": ["main"],
-                    "comment": {"startAt": 0, "total": 2, "comments": [
-                        {"body": body, "author": {"displayName": "Alex"}}
-                    ]},
-                    "customfield_102": {"name": "Example customer"}, "attachment": [
-                        {"id": "19", "filename": "figure.png", "mimeType": "image/png", "size": 6}
-                    ]
-                }}),
-            ),
-            "/rest/api/3/issue/EX-1/comment" => {
-                assert_eq!(query.get("startAt").unwrap(), "1");
+        let query = pairs(query);
+        Ok(match path {
+            "/rest/api/3/issue/EX-1" => {
+                assert!(!query["fields"].contains("comment"));
                 reply(
                     200,
-                    json!({"total": 2, "comments": [
-                        {"body": "Second comment", "author": {"displayName": "Morgan"}}
-                    ]}),
+                    json!({"fields": {
+                        "description": body, "summary": "Example", "customfield_101": ["main"],
+                        "customfield_102": {"name": "Example customer"}, "attachment": [
+                            {"id": "19", "filename": "figure.png", "mimeType": "image/png", "size": 6}
+                        ]
+                    }}),
                 )
             }
-            "/rest/api/3/attachment/content/19"
-                if query.get("redirect").is_some_and(|v| v == "true") =>
-            {
+            // A partial first page continues at the first unread comment.
+            "/rest/api/3/issue/EX-1/comment" => {
+                assert_eq!(query["orderBy"], "created");
+                let comment = if query["startAt"] == "0" {
+                    json!({"id": "10", "body": body, "author": {"displayName": "Alex"}})
+                } else {
+                    assert_eq!(query["startAt"], "1");
+                    json!({"id": "11", "body": "Second comment", "author": {"displayName": "Morgan"}})
+                };
+                reply(200, json!({"total": 2, "comments": [comment]}))
+            }
+            "/rest/api/3/attachment/content/19" if query["redirect"] == "true" => {
                 observed_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Response::builder()
                     .status(303)
@@ -222,7 +232,7 @@ fn detail_returns_before_inline_media_probes_and_preserves_partial_comments() {
                     .unwrap()
             }
             "/rest/api/3/attachment/content/19" | "/rest/api/3/attachment/thumbnail/19" => {
-                assert_eq!(query.get("redirect").unwrap(), "false");
+                assert_eq!(query["redirect"], "false");
                 Response::builder()
                     .header("Content-Type", "image/png")
                     .body(Body::builder().data(b"figure".to_vec()))
@@ -270,9 +280,9 @@ fn detail_returns_before_inline_media_probes_and_preserves_partial_comments() {
 #[test]
 fn restores_saved_sprint_when_it_has_closed() {
     let mut client = mock_client();
-    client.fixture = Some(Box::new(|method, url, _| {
+    client.fixture = Some(Box::new(|method, path, _, _| {
         assert_eq!(method, "GET");
-        Ok(match url.path() {
+        Ok(match path {
             "/rest/agile/1.0/board/42/sprint" => reply(
                 200,
                 json!({
@@ -304,7 +314,8 @@ fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
     let requests = Arc::new(AtomicUsize::new(0));
     let calls = requests.clone();
     let previews = AtomicUsize::new(0);
-    client.fixture = Some(Box::new(move |method, url, _| match (method, url.path()) {
+    let comments = AtomicUsize::new(0);
+    client.fixture = Some(Box::new(move |method, path, _, _| match (method, path) {
         ("GET", "/rest/agile/1.0/board/42/sprint") => {
             Ok(reply(200, json!({"values": [], "isLast": true})))
         }
@@ -317,16 +328,22 @@ fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
                 .unwrap())
         }
         ("GET", "/rest/api/3/issue/EX-1") => {
-            let count = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            calls.fetch_add(1, Ordering::Relaxed);
             Ok(reply(
                 200,
                 json!({"fields": {
-                "summary": "Example", "status": {"name": "Todo"},
-                "priority": {"name": "High"}, "customfield_8": 1,
-                    "comment": {"startAt": 0, "total": 1, "comments": [
-                        {"body": format!("Comment {count}"), "author": {"displayName": "Alex"}}
-                    ]}
+                    "summary": "Example", "status": {"name": "Todo"},
+                    "priority": {"name": "High"}, "customfield_8": 1
                 }}),
+            ))
+        }
+        ("GET", "/rest/api/3/issue/EX-1/comment") => {
+            let count = comments.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(reply(
+                200,
+                json!({"total": 1, "comments": [
+                    {"id": "1", "body": format!("Comment {count}"), "author": {"displayName": "Alex"}}
+                ]}),
             ))
         }
         other => panic!("unexpected cache fixture request: {other:?}"),
@@ -363,9 +380,8 @@ fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
 
 #[test]
 fn detail_preserves_formatting_and_safe_link_targets() {
-    let site = Url::parse("https://example.atlassian.net/").unwrap();
-    let mut images = media::Images::new(&site, &[]);
-    let blocks = serde_json::to_value(images.blocks(&json!({"type": "doc", "content": [
+    let mut images = media::Images::new("https://example.atlassian.net", &[]);
+    let blocks = images.blocks(&json!({"type": "doc", "content": [
         {"type": "heading", "content": [{"type": "text", "text": "Acceptance criteria"}]},
         {"type": "paragraph", "content": [
             {"type": "text", "text": "Ask ", "marks": [{"type":"strong"}]},
@@ -373,11 +389,14 @@ fn detail_preserves_formatting_and_safe_link_targets() {
             {"type": "text", "text": " about "},
             {"type": "inlineCard", "attrs": {"url": "https://example.com/spec"}},
             {"type": "text", "text": " or see (https://example.com/a_(b)). "},
+            {"type": "text", "text": "Spaced", "marks": [{"type":"link", "attrs": {"href":"https://example.com/a b#part"}}]},
+            {"type": "text", "text": "Relative", "marks": [{"type":"link", "attrs": {"href":"/browse/EX-2"}}]},
+            {"type": "text", "text": "Credentials", "marks": [{"type":"link", "attrs": {"href":"https://user:pw@example.com/"}}]},
             {"type": "text", "text": "Unsafe link", "marks": [{"type":"link", "attrs": {"href":"javascript:alert(1)"}}]}
         ]},
         {"type": "codeBlock", "content": [{"type": "text", "text": "  cargo test\n  ./verify"}]},
         {"type": "mediaSingle", "content": [{"type":"media", "attrs": {"id": MEDIA_ID, "alt": "Unknown image"}}]}
-    ]}))).unwrap();
+    ]}));
     assert_eq!(blocks.as_array().unwrap().len(), 3);
     assert_eq!(blocks[0]["style"], "heading");
     assert_eq!(blocks[1]["runs"][0]["bold"], true);
@@ -392,8 +411,16 @@ fn detail_preserves_formatting_and_safe_link_targets() {
         .iter()
         .filter_map(|run| run["href"].as_str())
         .collect();
-    assert_eq!(links.len(), 3);
-    assert_eq!(links[2], "https://example.com/a_(b)");
+    assert_eq!(
+        links,
+        [
+            "https://example.atlassian.net/jira/people/557057:alex",
+            "https://example.com/spec",
+            "https://example.com/a_(b)",
+            "https://example.com/a%20b#part",
+            "https://example.atlassian.net/browse/EX-2",
+        ]
+    );
     assert!(blocks[1]["text"].as_str().unwrap().ends_with("Unsafe link"));
     assert_eq!(blocks[2]["style"], "code");
     assert_eq!(blocks[2]["text"], "  cargo test\n  ./verify");
@@ -404,13 +431,11 @@ fn bulk_download_keeps_existing_files_and_reports_partial_failure() {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let mut client = mock_client();
-    client.fixture = Some(Box::new(|method, url, _| {
+    client.fixture = Some(Box::new(|method, path, query, _| {
         assert_eq!(method, "GET");
-        Ok(match url.path() {
+        Ok(match path {
             "/rest/api/3/issue/EX-1" => {
-                assert!(url
-                    .query_pairs()
-                    .any(|(name, value)| name == "fields" && value == "attachment"));
+                assert_eq!(query, [("fields", "attachment")]);
                 reply(
                     200,
                     json!({"fields": {"attachment": [
@@ -468,8 +493,8 @@ fn today_counts_only_my_logs_within_local_day_and_includes_recent_unindexed_issu
     let mut client = mock_client();
     let day = worklogs::Day::fixture("2026-11-29T23:00:00Z", "2026-11-30T23:00:00Z");
     client.worklogs.record("NEW-1");
-    client.fixture = Some(Box::new(|method, url, payload| {
-        let response = match url.path() {
+    client.fixture = Some(Box::new(|method, path, query, payload| {
+        let response = match path {
             "/rest/api/3/myself" => {
                 assert_eq!(method, "GET");
                 reply(200, json!({"accountId": "my-account"}))
@@ -491,16 +516,10 @@ fn today_counts_only_my_logs_within_local_day_and_includes_recent_unindexed_issu
                 }
             }
             "/rest/api/3/issue/OTHER-1/worklog" => {
-                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
-                assert_eq!(
-                    query.get("startedAfter").map(|v| v.as_ref()),
-                    Some("1795993199999")
-                );
-                assert_eq!(
-                    query.get("startedBefore").map(|v| v.as_ref()),
-                    Some("1796079600000")
-                );
-                if query.get("startAt").map(|v| v.as_ref()) == Some("2") {
+                let query = pairs(query);
+                assert_eq!(query["startedAfter"], "1795993199999");
+                assert_eq!(query["startedBefore"], "1796079600000");
+                if query["startAt"] == "2" {
                     reply(
                         200,
                         json!({"total": 5, "worklogs": [
@@ -531,4 +550,110 @@ fn today_counts_only_my_logs_within_local_day_and_includes_recent_unindexed_issu
     }));
     let total = client.worklogs.today(&client, day).unwrap();
     assert_eq!(total, json!({"seconds": 6300, "display": "1h 45m"}));
+}
+
+#[test]
+fn comments_follow_jira_threads_and_replies_mention_the_author() {
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields::default());
+    let posted = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let requests = posted.clone();
+    client.fixture = Some(Box::new(move |method, path, _, payload| {
+        Ok(match (method, path) {
+            ("GET", "/rest/api/3/issue/EX-1") => {
+                reply(200, json!({"fields": {"summary": "Example"}}))
+            }
+            ("GET", "/rest/api/3/issue/EX-1/comment") => {
+                let comment = |id: &str, parent: Option<u64>, author: &str| {
+                    let mut comment = json!({"id": id, "body": format!("Comment {id}"),
+                        "author": {"displayName": author, "accountId": format!("{author}-id")},
+                        "created": "2026-11-30T09:00:00.000+0100"});
+                    if let Some(parent) = parent {
+                        comment["parentId"] = json!(parent);
+                    }
+                    comment
+                };
+                // Jira lists comments by creation time and links replies by parent ID.
+                reply(
+                    200,
+                    json!({"total": 5, "comments": [
+                        comment("1", None, "Alex"),
+                        comment("2", None, "Sam"),
+                        comment("3", Some(1), "Morgan"),
+                        comment("4", Some(3), "Alex"),
+                        comment("5", Some(99), "Kim")
+                    ]}),
+                )
+            }
+            ("POST", "/rest/api/3/issue/EX-1/comment") => {
+                let payload = payload.unwrap();
+                let threaded = payload["parentId"].is_number();
+                requests.lock().unwrap().push(payload);
+                reply(201, json!({"id": if threaded { "6" } else { "7" }}))
+            }
+            ("GET", "/rest/api/3/issue/EX-1/comment/6") => {
+                reply(200, json!({"id": "6", "parentId": 1}))
+            }
+            other => panic!("unexpected comment request: {other:?}"),
+        })
+    }));
+
+    let detail = client.call("detail", &json!({"key": "EX-1"})).unwrap();
+    let shown: Vec<_> = detail["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap(),
+                c["thread"].as_str().unwrap(),
+                c["reply"] == true,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("1", "1", false),
+            ("3", "1", true),
+            ("4", "1", true),
+            ("2", "2", false),
+            ("5", "5", false)
+        ]
+    );
+    assert_eq!(detail["comments"][1]["author_id"], "Morgan-id");
+    assert_eq!(detail["comments"][0]["created"], 1_796_025_600_000u64);
+
+    let answer = json!({"key": "EX-1", "text": "  Thanks!\nSecond line  ", "thread": "1",
+                        "mention": {"id": "Morgan-id", "name": "Morgan"}});
+    let outcome = client.call("comment", &answer).unwrap();
+    assert_eq!(outcome, json!({"reply": true, "threaded": true}));
+    assert!(client
+        .call("cached_detail", &json!({"key": "EX-1"}))
+        .unwrap()
+        .is_null());
+    let plain = json!({"key": "EX-1", "text": "Looks good."});
+    assert_eq!(client.call("comment", &plain).unwrap()["reply"], false);
+    let blank = json!({"key": "EX-1", "text": "  "});
+    assert!(client.call("comment", &blank).is_err());
+
+    let posted = posted.lock().unwrap();
+    assert_eq!(posted[0]["parentId"], 1);
+    assert_eq!(
+        posted[0]["body"]["content"][0]["content"],
+        json!([
+            {"type": "mention", "attrs": {"id": "Morgan-id", "text": "@Morgan"}},
+            {"type": "text", "text": " "},
+            {"type": "text", "text": "Thanks!"}
+        ])
+    );
+    assert_eq!(
+        posted[0]["body"]["content"][1]["content"][0]["text"],
+        "Second line"
+    );
+    assert!(posted[1].get("parentId").is_none());
+    assert_eq!(
+        posted[1]["body"]["content"][0]["content"][0]["text"],
+        "Looks good."
+    );
 }

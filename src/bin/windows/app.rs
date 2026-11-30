@@ -34,6 +34,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const RESPONSE: u32 = WM_APP + 1;
 const SELECT: u32 = WM_APP + 2;
 const START: u32 = WM_APP + 3;
+/// Posted by the detail pane when someone chooses Reply. WPARAM is the comment index.
+const REPLY: u32 = WM_APP + 4;
 const TODAY_TIMER: usize = 1;
 const SPRINT: u16 = 101;
 const ASSIGNEE: u16 = 102;
@@ -46,6 +48,7 @@ const LIVE: u16 = 108;
 const DOWNLOAD: u16 = 109;
 const DOWNLOAD_ALL: u16 = 111;
 const CLOSE_DETAILS: u16 = 112;
+const COMMENT: u16 = 113;
 const COLUMNS: [&str; 5] = ["key", "summary", "status", "assignee", "points"];
 
 pub fn run() {
@@ -135,6 +138,7 @@ enum Tag {
     },
     Download(String),
     DownloadAll(String),
+    Comment(String),
 }
 struct Completion {
     generation: u64,
@@ -191,6 +195,7 @@ struct Controls {
     download: HWND,
     download_all: HWND,
     close_details: HWND,
+    comment: HWND,
     notice: HWND,
     today: HWND,
 }
@@ -221,6 +226,7 @@ struct App {
     visible: Vec<usize>,
     assignees: Vec<Option<String>>,
     attachments: Vec<Value>,
+    comments: Vec<Value>,
     loaded_sprint: Option<u64>,
     selected: Option<String>,
     can_edit_points: bool,
@@ -257,6 +263,7 @@ impl App {
             visible: Vec::new(),
             assignees: Vec::new(),
             attachments: Vec::new(),
+            comments: Vec::new(),
             loaded_sprint: None,
             selected: None,
             can_edit_points: false,
@@ -344,6 +351,7 @@ impl App {
             control(window, "BUTTON", "Download All", WS_TABSTOP, DOWNLOAD_ALL);
         self.controls.close_details =
             control(window, "BUTTON", "Close Details", WS_TABSTOP, CLOSE_DETAILS);
+        self.controls.comment = control(window, "BUTTON", "Add Comment…", WS_TABSTOP, COMMENT);
         self.controls.detail = Pane::create(window, &self.pane);
         self.set_attachments(Vec::new());
         set_combo(self.controls.sprint, ["No sprint selected"].into_iter());
@@ -394,6 +402,7 @@ impl App {
         );
         if details_open {
             let picker = (right - 190).max(50);
+            MoveWindow(c.comment, left + right - 320, 12, 106, 26, 1);
             MoveWindow(c.live, left + right - 206, 12, 98, 26, 1);
             MoveWindow(c.close_details, left + right - 100, 12, 100, 26, 1);
             MoveWindow(c.attachments, left, 46, picker, 212, 1);
@@ -406,6 +415,7 @@ impl App {
             c.detail,
             c.live,
             c.close_details,
+            c.comment,
             c.attachments,
             c.download,
             c.download_all,
@@ -767,6 +777,7 @@ impl App {
 
     fn load_detail(&mut self) {
         self.detail_ticket.fetch_add(1, Ordering::Relaxed);
+        self.comments.clear();
         self.set_attachments(Vec::new());
         let issue = self.selected.as_deref().and_then(|key| {
             self.issues
@@ -792,6 +803,7 @@ impl App {
     }
 
     fn show_detail(&mut self, detail: &Value, ticket: u64) {
+        self.comments = array(&detail["comments"]).to_vec();
         self.set_attachments(array(&detail["attachments"]).to_vec());
         let images = self.pane.borrow_mut().issue(detail);
         self.redraw_detail();
@@ -858,6 +870,7 @@ impl App {
             (DOWNLOAD, _) => self.download(),
             (DOWNLOAD_ALL, _) => self.download_all(),
             (CLOSE_DETAILS, _) => self.close_details(),
+            (COMMENT, _) => self.add_comment(None),
             _ => {}
         }
     }
@@ -997,6 +1010,26 @@ impl App {
                     }
                 }
             }
+            (Tag::Comment(key), result) => {
+                self.editing = false;
+                self.update_actions();
+                match result {
+                    Ok(outcome) => {
+                        self.notice(
+                            match (outcome["reply"] == true, outcome["threaded"] == true) {
+                                (true, true) => "Reply added.",
+                                (true, false) => "Jira added your reply as a new comment.",
+                                _ => "Comment added.",
+                            },
+                        );
+                        if self.selected.as_deref() == Some(key.as_str()) {
+                            self.pane.borrow_mut().keep_position();
+                            self.load_detail();
+                        }
+                    }
+                    Err(error) => self.error(&error),
+                }
+            }
             (Tag::Download(filename), result) => {
                 self.downloading = false;
                 self.update_actions();
@@ -1097,6 +1130,43 @@ impl App {
                 );
             }
         }
+    }
+
+    /// Adds a comment, or a reply to the comment at `answering`. Replies join the
+    /// comment's thread and mention its author.
+    fn add_comment(&mut self, answering: Option<usize>) {
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        if self.editing {
+            return;
+        }
+        let target = answering
+            .and_then(|index| self.comments.get(index))
+            .cloned();
+        let (title, button) = match &target {
+            Some(comment) => (
+                format!("Reply to {}", value_str(&comment["author"])),
+                "Reply",
+            ),
+            None => (format!("Add Comment to {key}"), "Comment"),
+        };
+        let fields = [Field("Comment".into(), Input::Multiline(String::new()))];
+        let Some(answers) = form::show(self.window, &title, button, &fields) else {
+            return;
+        };
+        let [Answer::Text(text)] = answers.as_slice() else {
+            return;
+        };
+        let mut args = json!({"key": key, "text": text});
+        if let Some(comment) = target {
+            args["thread"] = comment["thread"].clone();
+            args["mention"] = json!({"id": comment["author_id"], "name": comment["author"]});
+        }
+        self.editing = true;
+        self.update_actions();
+        self.notice("Saving to Jira…");
+        self.request("comment", args, Tag::Comment(key));
     }
 
     fn set_today(&self, value: &str) {
@@ -1339,10 +1409,10 @@ impl App {
 
     fn open_jira(&self) {
         let Some(key) = &self.selected else { return };
-        let Ok(url) = url::Url::parse(&self.settings.site) else {
+        let Some(host) = jiralight::site_host(&self.settings.site) else {
             return;
         };
-        let target = format!("{}/browse/{key}", url.origin().ascii_serialization());
+        let target = format!("https://{host}/browse/{key}");
         unsafe {
             ShellExecuteW(
                 self.window,
@@ -1392,6 +1462,7 @@ impl App {
             EnableWindow(c.status, ready.into());
             EnableWindow(c.points, (ready && self.can_edit_points).into());
             EnableWindow(c.work, ready.into());
+            EnableWindow(c.comment, ready.into());
             EnableWindow(c.live, selected.into());
             EnableWindow(c.attachments, (!self.attachments.is_empty()).into());
             EnableWindow(
@@ -1468,6 +1539,7 @@ unsafe extern "system" fn window_proc(
                 }
                 START => app.start(),
                 SELECT => app.select_issue(),
+                REPLY => app.add_comment(Some(wparam)),
                 WM_TIMER if wparam == TODAY_TIMER => app.refresh_today(true),
                 WM_TIMECHANGE => app.refresh_today(true),
                 WM_COMMAND => app.command(wparam),

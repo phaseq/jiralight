@@ -1,6 +1,5 @@
-use jiralight::Client;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use jiralight::{site_host, Client};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -8,7 +7,7 @@ use windows_sys::Win32::Security::Credentials::*;
 
 use super::wide;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default)]
 pub(super) struct Settings {
     pub site: String,
     pub email: String,
@@ -16,19 +15,42 @@ pub(super) struct Settings {
     pub cloud_id: String,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default)]
 pub(super) struct SprintFilters {
     pub sprint: Option<u64>,
     pub assignee: Option<String>,
     pub assignee_name: Option<String>,
 }
 
+// Both files keep the JSON keys of earlier versions.
+impl SprintFilters {
+    fn from_json(data: &Value) -> Self {
+        let text = |key: &str| data[key].as_str().map(str::to_owned);
+        Self {
+            sprint: data["sprint"].as_u64(),
+            assignee: text("assignee"),
+            assignee_name: text("assignee_name"),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"sprint": self.sprint, "assignee": self.assignee, "assignee_name": self.assignee_name})
+    }
+}
+
 impl Settings {
     pub fn load() -> Self {
-        Self::path()
+        let data: Value = Self::path()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
+        Self {
+            site: text("site"),
+            email: text("email"),
+            board: text("board"),
+            cloud_id: text("cloud_id"),
+        }
     }
 
     fn path() -> Option<PathBuf> {
@@ -40,10 +62,7 @@ impl Settings {
     }
 
     fn account(&self) -> String {
-        let site = url::Url::parse(&self.site)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_else(|| self.site.to_lowercase());
+        let site = site_host(&self.site).unwrap_or_else(|| self.site.to_lowercase());
         format!(
             "JiraLight/{site}/{}/{}",
             self.email.to_lowercase(),
@@ -64,10 +83,13 @@ impl Settings {
     }
 
     fn read_filters(path: &Path) -> BTreeMap<String, SprintFilters> {
-        std::fs::read(path)
+        let data: Option<Map<String, Value>> = std::fs::read(path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        data.into_iter()
+            .flatten()
+            .map(|(key, value)| (key, SprintFilters::from_json(&value)))
+            .collect()
     }
 
     pub fn filters(&self) -> SprintFilters {
@@ -81,7 +103,11 @@ impl Settings {
         let mut saved = Self::read_filters(&path);
         saved.insert(self.filter_key(), filters.clone());
         let next = path.with_extension(format!("{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec(&saved).map_err(|error| error.to_string())?;
+        let saved: Map<_, _> = saved
+            .into_iter()
+            .map(|(key, f)| (key, f.to_json()))
+            .collect();
+        let bytes = Value::Object(saved).to_string();
         if let Err(error) = std::fs::write(&next, bytes).and_then(|_| std::fs::rename(&next, path))
         {
             let _ = std::fs::remove_file(next);
@@ -150,10 +176,8 @@ impl Settings {
                 .ok_or("Could not locate the settings folder.")?,
         )
         .map_err(|error| error.to_string())?;
-        std::fs::write(
-            path,
-            serde_json::to_vec(self).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())
+        let saved = json!({"site": self.site, "email": self.email,
+                           "board": self.board, "cloud_id": self.cloud_id});
+        std::fs::write(path, saved.to_string()).map_err(|error| error.to_string())
     }
 }

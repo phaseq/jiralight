@@ -12,13 +12,18 @@ use windows_sys::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::rich::{Fonts, LinkHit, Paragraph, BOLD, TITLE};
-use super::{instance, wide};
+use super::{instance, wide, REPLY};
+
+/// Link target prefix for a comment's Reply action. The suffix is the comment's index.
+const REPLY_LINK: &str = "jiralight:reply:";
 
 pub(super) struct Pane {
     lines: Vec<Line>,
     links: Vec<LinkHit>,
     scroll: i32,
     height: i32,
+    /// Scroll position to restore when the issue reloads, such as after a new comment.
+    restore: Option<i32>,
 }
 enum Line {
     Text(String, bool),
@@ -33,6 +38,8 @@ enum Line {
     Comment {
         author: String,
         timestamp: String,
+        reply: bool,
+        index: usize,
     },
     CommentEnd,
     Gap(i32),
@@ -103,6 +110,7 @@ impl Pane {
             links: Vec::new(),
             scroll: 0,
             height: 0,
+            restore: None,
         })
     }
 
@@ -140,6 +148,7 @@ impl Pane {
     }
 
     pub fn reset(&mut self, message: &str) {
+        self.restore = None;
         self.clear();
         self.line(message, false);
     }
@@ -164,8 +173,14 @@ impl Pane {
             .push(Line::Summary(text(&issue["summary"]).into()));
     }
 
+    pub fn keep_position(&mut self) {
+        self.restore = Some(self.scroll);
+    }
+
     pub fn issue(&mut self, data: &Value) -> Vec<String> {
         self.clear();
+        // Painting clamps the position to the new content height.
+        self.scroll = self.restore.take().unwrap_or(0);
         self.header(data);
         let fields = array(&data["fields"]);
         let mut previews = Vec::new();
@@ -200,13 +215,22 @@ impl Pane {
         if comments.is_empty() {
             self.line("No comments.", false);
         }
-        for comment in comments {
+        for (index, comment) in comments.iter().enumerate() {
             let author = comment["author"]
                 .as_str()
                 .unwrap_or("Unknown author")
                 .to_owned();
-            let timestamp = comment_timestamp(text(&comment["created"]));
-            self.lines.push(Line::Comment { author, timestamp });
+            let timestamp = comment["created"]
+                .as_i64()
+                .map(local_time)
+                .unwrap_or_default();
+            let reply = comment["reply"] == true;
+            self.lines.push(Line::Comment {
+                author,
+                timestamp,
+                reply,
+                index,
+            });
             self.blocks(&comment["blocks"], "Empty comment.", &mut previews);
             self.lines.push(Line::CommentEnd);
         }
@@ -330,9 +354,16 @@ impl Pane {
                     draw_text(dc, value, value_box, regular);
                     top += row_height;
                 }
-                Line::Comment { author, timestamp } => {
+                Line::Comment {
+                    author,
+                    timestamp,
+                    reply,
+                    index,
+                } => {
+                    // Replies are indented below the comment that starts their thread.
+                    let indent = if *reply { 24 } else { 0 };
                     let rule = RECT {
-                        left: 14,
+                        left: 14 + indent,
                         right,
                         top: top + 2,
                         bottom: top + 3,
@@ -341,11 +372,28 @@ impl Pane {
                         FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
                     }
                     top += 12;
-                    content_left = 23;
+                    content_left = 23 + indent;
+                    SelectObject(dc, base);
+                    let label = wide("Reply");
+                    let mut size = SIZE::default();
+                    GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut size);
+                    let action = RECT {
+                        left: right - size.cx - 2,
+                        right,
+                        top,
+                        bottom: top + size.cy,
+                    };
+                    if action.top < bounds.bottom && action.bottom > 0 {
+                        draw_text(dc, "Reply", action, GetSysColor(COLOR_HOTLIGHT));
+                        self.links.push(LinkHit {
+                            rect: action,
+                            target: format!("{REPLY_LINK}{index}").into(),
+                        });
+                    }
                     SelectObject(dc, fonts.get(BOLD));
                     let author_box = RECT {
                         left: content_left,
-                        right,
+                        right: action.left - 12,
                         top,
                         bottom: bounds.bottom,
                     };
@@ -522,7 +570,11 @@ unsafe extern "system" fn proc(
                         y: (lparam >> 16) as i16 as i32,
                     };
                     if let Some(url) = pane.link_at(point) {
-                        if url.starts_with("https://") || url.starts_with("http://") {
+                        if let Some(index) = url.strip_prefix(REPLY_LINK) {
+                            if let std::result::Result::Ok(index) = index.parse::<usize>() {
+                                PostMessageW(GetParent(window), REPLY, index, 0);
+                            }
+                        } else if url.starts_with("https://") || url.starts_with("http://") {
                             ShellExecuteW(
                                 window,
                                 wide("open").as_ptr(),
@@ -566,18 +618,15 @@ unsafe fn draw_text(dc: HDC, value: &str, mut rect: RECT, color: u32) -> i32 {
     height
 }
 
-fn comment_timestamp(source: &str) -> String {
-    if source.as_bytes().get(10) == Some(&b'T') {
-        if let (Some(date), Some(time)) = (source.get(..10), source.get(11..16)) {
-            let offset = source
-                .get(16..)
-                .and_then(|rest| rest.find(['+', '-', 'Z']).map(|at| &rest[at..]));
-            return format!("{date} · {time} {}", offset.unwrap_or_default())
-                .trim_end()
-                .to_owned();
-        }
-    }
-    source.to_owned()
+/// Shows a comment time in the computer's time zone, such as 2026-11-30 · 09:00.
+fn local_time(milliseconds: i64) -> String {
+    jiff::Timestamp::from_millisecond(milliseconds)
+        .map(|time| {
+            time.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d · %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 fn array(value: &Value) -> &[Value] {
