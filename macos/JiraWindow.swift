@@ -225,8 +225,11 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             detail.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor)
         ])
         document.setContentHuggingPriority(.init(1), for: .vertical)
-        let fitHeight = document.heightAnchor.constraint(equalTo: detail.heightAnchor)
-        fitHeight.priority = .defaultHigh
+        // The document is as tall as the details or the visible area, whichever is taller.
+        // Only the document is pulled toward the visible height, so short details keep
+        // their natural height instead of stretching rows of the Details table.
+        let fitHeight = document.heightAnchor.constraint(equalTo: detailScroll.contentView.heightAnchor)
+        fitHeight.priority = .init(1)
         fitHeight.isActive = true
         let close = button("Close Details", #selector(closeIssue))
         let detailActions = horizontal([NSView(), live, close])
