@@ -52,6 +52,7 @@ struct Fields {
     points: Option<String>,
     customer: Option<String>,
     merged: Option<String>,
+    changelog: Option<String>,
     board_estimates_points: bool,
 }
 
@@ -145,6 +146,9 @@ impl Client {
                     "transition" => {
                         let outcome = self.transition(key, data);
                         self.workflows.invalidate(key);
+                        if data["changelog"].is_string() {
+                            self.cache.remove(&format!("issue:{key}"));
+                        }
                         outcome
                     }
                     "points" => self.points(key, data),
@@ -156,6 +160,7 @@ impl Client {
                 Ok(saved)
             }
             "comment" => self.comment(issue_key(data)?, data),
+            "changelog" => self.changelog(issue_key(data)?, data),
             "users" => self.people.load(self),
             "download" => self.download(data),
             "attachment_file" => self.attachment_file(data),
@@ -326,6 +331,7 @@ impl Client {
             }),
             customer: discover(&["Customer"], ""),
             merged: discover(&["Merged to"], ""),
+            changelog: discover(&["Changelog"], ""),
             board_estimates_points: configured_points.is_some()
                 && config["estimation"]["type"] == "field",
         };
@@ -448,6 +454,7 @@ impl Client {
             })
             .collect();
         let priority = display(&data["priority"]);
+        let changelog = plain_text(field(data, &fields.changelog));
         Ok(json!({
             "key": key, "summary": data["summary"], "status": data["status"]["name"],
             "priority": priority,
@@ -455,12 +462,17 @@ impl Client {
             "description": description,
             "comments": comments,
             "inline_media": images.plan(),
+            // Null when the board has no Changelog field. Formatted values lose
+            // their formatting when edited as plain text.
+            "changelog": fields.changelog.as_ref().map(|_| &changelog.0),
+            "changelog_formatted": changelog.1,
             "attachments": attachments.iter().map(|a| json!({
                 "id": a["id"], "name": a["filename"], "size": a["size"]
             })).collect::<Vec<_>>(),
             "fields": [
                 ["Fix versions", &display(&data["fixVersions"])],
                 ["Merged to", &display(field(data, &fields.merged))],
+                ["Changelog", &changelog.0],
                 ["Assignee", &display(&data["assignee"])],
                 ["Reporter", &display(&data["reporter"])],
                 ["Priority", &priority],
@@ -488,6 +500,7 @@ impl Client {
             &fields.points,
             &fields.customer,
             &fields.merged,
+            &fields.changelog,
         ] {
             columns.extend(custom.as_deref());
         }
@@ -533,10 +546,12 @@ impl Client {
         let transitions = data["transitions"]
             .as_array()
             .ok_or("Jira returned an unreadable transition list.")?;
+        let changelog = self.field_map()?.changelog;
         Ok(json!(transitions.iter().map(|transition| {
             let mut required = Vec::new();
             for (key, meta) in transition["fields"].as_object().into_iter().flatten() {
-                if meta["required"] != true || meta["hasDefaultValue"] == true {
+                // The app offers the Changelog on every transition that shows it.
+                if meta["required"] != true || meta["hasDefaultValue"] == true || Some(key) == changelog.as_ref() {
                     continue;
                 }
                 let label = meta["name"].as_str().unwrap_or(key);
@@ -572,7 +587,10 @@ impl Client {
                 };
                 required.push(json!({"key": key, "label": label, "kind": kind, "options": choices}));
             }
-            json!({"id": transition["id"], "name": transition["name"], "status": transition["to"]["name"], "required": required})
+            // A workflow validator can require the Changelog without marking it required here.
+            let offers_changelog = changelog.as_ref().is_some_and(|id| transition["fields"].get(id).is_some());
+            json!({"id": transition["id"], "name": transition["name"], "status": transition["to"]["name"],
+                   "required": required, "changelog": offers_changelog})
         }).collect::<Vec<_>>()))
     }
 
@@ -604,6 +622,10 @@ impl Client {
                 values.insert(name.clone(), value);
             }
             payload["fields"] = Value::Object(values);
+        }
+        if let Some(text) = data["changelog"].as_str() {
+            let id = self.changelog_field()?;
+            payload["fields"][id] = text_document(text.trim());
         }
         self.json(
             "POST",
@@ -677,6 +699,22 @@ impl Client {
             &[("adjustEstimate", "leave")],
             Some(worklog),
         )
+    }
+
+    /// Replaces the issue's Changelog. Empty text clears it.
+    fn changelog(&self, key: &str, data: &Value) -> Result<Value> {
+        let id = self.changelog_field()?;
+        let value = text_document(string(data, "text")?.trim());
+        let path = format!("rest/api/3/issue/{key}");
+        self.json("PUT", &path, &[], Some(json!({"fields": { (id): value }})))?;
+        self.cache.remove(&format!("issue:{key}"));
+        Ok(Value::Null)
+    }
+
+    fn changelog_field(&self) -> Result<String> {
+        self.field_map()?
+            .changelog
+            .ok_or_else(|| "Jira did not identify a Changelog field for this board.".into())
     }
 
     /// Adds a comment. "@Name" becomes a mention for a person in `mentions`, such as
@@ -846,6 +884,56 @@ fn api_error(response: Response<Body>) -> String {
 
 fn document(text: &str) -> Value {
     people::document(text, &[], &[])
+}
+
+/// A Jira document for text, or null to clear the field.
+fn text_document(text: &str) -> Value {
+    if text.is_empty() {
+        Value::Null
+    } else {
+        document(text)
+    }
+}
+
+/// Returns a Jira document as plain text with one line per paragraph, and whether
+/// it has formatting that plain text cannot keep, such as lists or links.
+fn plain_text(value: &Value) -> (String, bool) {
+    fn inline(node: &Value, text: &mut String, formatted: &mut bool) {
+        match node["type"].as_str() {
+            Some("text") => {
+                text.push_str(node["text"].as_str().unwrap_or_default());
+                *formatted |= node["marks"]
+                    .as_array()
+                    .is_some_and(|marks| !marks.is_empty());
+            }
+            Some("hardBreak") => text.push('\n'),
+            _ => {
+                *formatted = true;
+                for child in node["content"].as_array().into_iter().flatten() {
+                    inline(child, text, formatted);
+                }
+            }
+        }
+    }
+    if let Some(text) = value.as_str() {
+        return (text.to_owned(), false);
+    }
+    let (mut text, mut formatted) = (String::new(), false);
+    for (index, block) in value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if index > 0 {
+            text.push('\n');
+        }
+        formatted |= block["type"] != "paragraph";
+        for child in block["content"].as_array().into_iter().flatten() {
+            inline(child, &mut text, &mut formatted);
+        }
+    }
+    (text, formatted)
 }
 
 /// Orders comments as Jira shows them: each top-level comment followed by its replies.

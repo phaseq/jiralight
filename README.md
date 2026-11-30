@@ -25,6 +25,8 @@ The app loads the sprint on startup and on **Refresh**. It selects the active sp
 
 Details and comments appear as soon as Jira returns them, and inline images load in the background. The description comes first, followed by a table of properties, attachments, and comments. Click an inline image to open the full attachment in Quick Look on macOS or in the default image viewer on Windows. JiraLight keeps opened images in a temporary folder for one day. Web links and Jira mentions open in your default browser. **Open in Jira** opens the selected issue in your browser.
 
+The **Changelog** row shows the issue's changelog entry. Use **Edit** to change it. When a state change can set the changelog, such as moving to QA-Todo, the dialog shows it so you can fill it in before the move.
+
 JiraLight keeps issues you have opened in memory for the session, up to 12 MiB, so revisiting them is instant. **Refresh** clears this cache and reloads the selected issue.
 
 ### Comments
@@ -37,7 +39,7 @@ Select an attachment to save it to disk. **Download All** saves the issue's atta
 
 ## Verify the Jira integration
 
-`cargo test --locked` exercises sprint pagination, field discovery, status transitions, story points, worklogs, comment threads, replies and mentions, cache retention, memory limits, and manual refresh, bulk attachment downloads, rich text, and inline image mapping using fixture responses.
+`cargo test --locked` exercises sprint pagination, field discovery, status transitions, story points, worklogs, comment threads, replies and mentions, the changelog, cache retention, memory limits, and manual refresh, bulk attachment downloads, rich text, and inline image mapping using fixture responses.
 
 ## Known gaps
 

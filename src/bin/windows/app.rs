@@ -38,6 +38,8 @@ const START: u32 = WM_APP + 3;
 const REPLY: u32 = WM_APP + 4;
 /// Posted by the detail pane when someone clicks an inline image. WPARAM is its line index.
 const OPEN_IMAGE: u32 = WM_APP + 5;
+/// Posted by the detail pane when someone chooses Edit on the Changelog row.
+const EDIT_CHANGELOG: u32 = WM_APP + 6;
 const TODAY_TIMER: usize = 1;
 const SPRINT: u16 = 101;
 const ASSIGNEE: u16 = 102;
@@ -145,6 +147,7 @@ enum Tag {
     Comment(String),
     OpenFile(String),
     People,
+    Changelog(String),
 }
 struct Completion {
     generation: u64,
@@ -236,6 +239,9 @@ struct App {
     assignees: Vec<Option<String>>,
     attachments: Vec<Value>,
     comments: Vec<Value>,
+    /// The shown issue's Changelog as plain text, or None when it is unknown or the board has none.
+    changelog: Option<String>,
+    changelog_formatted: bool,
     /// Attachment IDs for inline images that Jira identified by media ID.
     image_attachments: HashMap<String, String>,
     loaded_sprint: Option<u64>,
@@ -277,6 +283,8 @@ impl App {
             assignees: Vec::new(),
             attachments: Vec::new(),
             comments: Vec::new(),
+            changelog: None,
+            changelog_formatted: false,
             image_attachments: HashMap::new(),
             loaded_sprint: None,
             selected: None,
@@ -796,6 +804,8 @@ impl App {
     fn load_detail(&mut self) {
         self.detail_ticket.fetch_add(1, Ordering::Relaxed);
         self.comments.clear();
+        self.changelog = None;
+        self.changelog_formatted = false;
         self.image_attachments.clear();
         self.set_attachments(Vec::new());
         let issue = self.selected.as_deref().and_then(|key| {
@@ -823,6 +833,8 @@ impl App {
 
     fn show_detail(&mut self, detail: &Value, ticket: u64) {
         self.comments = array(&detail["comments"]).to_vec();
+        self.changelog = detail["changelog"].as_str().map(str::to_owned);
+        self.changelog_formatted = detail["changelog_formatted"] == true;
         self.set_attachments(array(&detail["attachments"]).to_vec());
         let images = self.pane.borrow_mut().issue(detail);
         self.redraw_detail();
@@ -1051,6 +1063,20 @@ impl App {
                     Err(error) => self.error(&error),
                 }
             }
+            (Tag::Changelog(key), result) => {
+                self.editing = false;
+                self.update_actions();
+                match result {
+                    Ok(_) => {
+                        self.notice("Changelog saved.");
+                        if self.selected.as_deref() == Some(key.as_str()) {
+                            self.pane.borrow_mut().keep_position();
+                            self.load_detail();
+                        }
+                    }
+                    Err(error) => self.error(&error),
+                }
+            }
             (Tag::People, Ok(people)) => {
                 self.people = array(&people)
                     .iter()
@@ -1219,6 +1245,40 @@ impl App {
         self.request("comment", args, Tag::Comment(key));
     }
 
+    fn edit_changelog(&mut self) {
+        let (Some(key), Some(current)) = (self.selected.clone(), self.changelog.clone()) else {
+            return;
+        };
+        if self.editing {
+            return;
+        }
+        let input = Input::Comment {
+            text: current.clone(),
+            people: Vec::new(),
+        };
+        let fields = [Field("Changelog".into(), input)];
+        // The form has no room for a note, so the title warns about lost formatting.
+        let title = if self.changelog_formatted {
+            format!("Changelog for {key} (saving removes formatting)")
+        } else {
+            format!("Changelog for {key}")
+        };
+        let Some(answers) = form::show(self.window, &title, "Save", &fields) else {
+            return;
+        };
+        let [Answer::Text(text)] = answers.as_slice() else {
+            return;
+        };
+        if !changed(text, Some(&current)) {
+            return;
+        }
+        self.editing = true;
+        self.update_actions();
+        self.notice("Saving to Jira…");
+        let args = json!({"key": key, "text": text});
+        self.request("changelog", args, Tag::Changelog(key));
+    }
+
     /// Opens the full attachment behind an inline image in the default viewer.
     fn open_image(&mut self, line: usize) {
         let Some(id) = self.pane.borrow().image_at(line).map(str::to_owned) else {
@@ -1378,7 +1438,7 @@ impl App {
             self.error("This transition requires fields you can enter with Open in Jira.");
             return;
         }
-        let fields: Vec<_> = required
+        let mut fields: Vec<_> = required
             .iter()
             .map(|field| {
                 let input = if field["kind"] == "choice" {
@@ -1394,16 +1454,32 @@ impl App {
                 Field(value_str(&field["label"]).into(), input)
             })
             .collect();
+        // A workflow validator can require the Changelog, so offer it whenever Jira shows it.
+        let offers_changelog = option["changelog"] == true;
+        if offers_changelog {
+            let text = self.changelog.clone().unwrap_or_default();
+            let input = Input::Comment {
+                text,
+                people: Vec::new(),
+            };
+            fields.push(Field("Changelog".into(), input));
+        }
         let mut values = Map::new();
+        let mut changelog = None;
         if !fields.is_empty() {
-            let Some(answers) = form::show(
-                self.window,
-                "Required Transition Fields",
-                "Move Issue",
-                &fields,
-            ) else {
+            let title = if required.is_empty() {
+                format!("Move {key} to {}", value_str(&option["status"]))
+            } else {
+                "Required Transition Fields".into()
+            };
+            let Some(answers) = form::show(self.window, &title, "Move Issue", &fields) else {
                 return;
             };
+            if offers_changelog {
+                if let Some(Answer::Text(text)) = answers.get(required.len()) {
+                    changelog = changed(text, self.changelog.as_deref()).then(|| text.clone());
+                }
+            }
             for (field, answer) in required.iter().zip(answers) {
                 let value = match answer {
                     Answer::Choice(index) => field["options"][index]["value"].clone(),
@@ -1415,12 +1491,11 @@ impl App {
                 );
             }
         }
-        self.edit(
-            "transition",
-            json!({"key": key, "id": option["id"], "fields": values}),
-            "Issue moved.",
-            true,
-        );
+        let mut args = json!({"key": key, "id": option["id"], "fields": values});
+        if let Some(text) = changelog {
+            args["changelog"] = json!(text);
+        }
+        self.edit("transition", args, "Issue moved.", true);
     }
 
     fn edit(&mut self, operation: &'static str, args: Value, message: &'static str, refresh: bool) {
@@ -1611,6 +1686,7 @@ unsafe extern "system" fn window_proc(
                 SELECT => app.select_issue(),
                 REPLY => app.add_comment(Some(wparam)),
                 OPEN_IMAGE => app.open_image(wparam),
+                EDIT_CHANGELOG => app.edit_changelog(),
                 WM_TIMER if wparam == TODAY_TIMER => app.refresh_today(true),
                 WM_TIMECHANGE => app.refresh_today(true),
                 WM_COMMAND => app.command(wparam),
@@ -1630,6 +1706,12 @@ unsafe extern "system" fn window_proc(
         }
     }
     DefWindowProcW(window, message, wparam, lparam)
+}
+
+/// Whether edited text differs from a field's known value. An unknown value counts
+/// as empty, so a field that was never loaded is not cleared by accident.
+fn changed(text: &str, current: Option<&str>) -> bool {
+    text.trim() != current.unwrap_or_default().trim()
 }
 
 fn workflow_issue(issue: &Value) -> Value {

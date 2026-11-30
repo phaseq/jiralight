@@ -5,6 +5,13 @@ use std::collections::{HashMap, VecDeque};
 pub(super) type Transport =
     Box<dyn Fn(&str, &str, &[(&str, &str)], Option<Value>) -> Result<Response<Body>> + Send + Sync>;
 
+/// The value of a row in the details table.
+fn row<'a>(detail: &'a Value, label: &str) -> &'a str {
+    let rows = detail["fields"].as_array().expect("details table");
+    let found = rows.iter().find(|row| row[0] == label);
+    found.and_then(|row| row[1].as_str()).expect(label)
+}
+
 fn pairs<'a>(query: &[(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
     query.iter().copied().collect()
 }
@@ -255,8 +262,8 @@ fn detail_returns_before_inline_media_probes_and_preserves_partial_comments() {
     );
     assert_eq!(probe_count.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(detail["attachments"][0]["name"], "figure.png");
-    assert_eq!(detail["fields"][1], json!(["Merged to", "main"]));
-    assert_eq!(detail["fields"][5], json!(["Customer", "Example customer"]));
+    assert_eq!(row(&detail, "Merged to"), "main");
+    assert_eq!(row(&detail, "Customer"), "Example customer");
     assert_eq!(detail["url"], "https://example.atlassian.net/browse/EX-1");
     assert_eq!(
         client.call("preview", &json!({"id": "19"})).unwrap(),
@@ -353,7 +360,7 @@ fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
     assert!(client.call("cached_detail", &args).unwrap().is_null());
     let first = client.call("detail", &args).unwrap();
     assert_eq!(first["priority"], "High");
-    assert_eq!(first["fields"][4], json!(["Priority", "High"]));
+    assert_eq!(row(&first, "Priority"), "High");
     let first_preview = client.call("preview", &image).unwrap();
     client.call("sprints", &Value::Null).unwrap();
     assert_eq!(client.call("detail", &args).unwrap(), first);
@@ -366,8 +373,8 @@ fn refresh_clears_issues_and_previews_while_board_loads_and_edits_keep_them() {
     let displayed = client.call("cached_detail", &board).unwrap();
     assert_eq!(displayed["status"], "Dev");
     assert_eq!(displayed["priority"], "Low");
-    assert_eq!(displayed["fields"][4], json!(["Priority", "Low"]));
-    assert_eq!(displayed["fields"][7], json!(["Story Points", "3"]));
+    assert_eq!(row(&displayed, "Priority"), "Low");
+    assert_eq!(row(&displayed, "Story Points"), "3");
     assert_eq!(displayed["comments"], first["comments"]);
     assert_eq!(requests.load(Ordering::Relaxed), 1);
 
@@ -798,4 +805,110 @@ fn people_load_once_and_names_become_mentions() {
         posted[1]["content"][0]["content"],
         json!([mention("dup-2", "@Dup Name")])
     );
+}
+
+#[test]
+fn changelog_is_shown_edited_and_offered_on_transitions() {
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields {
+        changelog: Some("customfield_10530".into()),
+        ..Fields::default()
+    });
+    let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let requests = sent.clone();
+    client.fixture = Some(Box::new(move |method, path, query, payload| {
+        Ok(match (method, path) {
+            ("GET", "/rest/api/3/issue/EX-1") => {
+                assert!(pairs(query)["fields"].contains("customfield_10530"));
+                reply(
+                    200,
+                    json!({"fields": {"summary": "Example", "customfield_10530": {
+                        "type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
+                            {"type": "text", "text": "Fixed a crash"}, {"type": "hardBreak"},
+                            {"type": "text", "text": "in the importer"}
+                        ]}]
+                    }}}),
+                )
+            }
+            ("GET", "/rest/api/3/issue/EX-1/comment") => {
+                reply(200, json!({"total": 0, "comments": []}))
+            }
+            ("GET", "/rest/api/3/issue/EX-1/transitions") => {
+                let changelog = |required| {
+                    json!({"name": "Changelog", "required": required,
+                    "schema": {"type": "string", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"}})
+                };
+                reply(
+                    200,
+                    json!({"transitions": [
+                        {"id": "111", "name": "QA-Todo", "to": {"name": "QA-Todo"},
+                         "fields": {"customfield_10530": changelog(false)}},
+                        {"id": "141", "name": "Done", "to": {"name": "Done"},
+                         "fields": {"customfield_10530": changelog(true)}},
+                        {"id": "171", "name": "Blocked", "to": {"name": "Blocked"}, "fields": {}}
+                    ]}),
+                )
+            }
+            ("POST", "/rest/api/3/issue/EX-1/transitions") | ("PUT", "/rest/api/3/issue/EX-1") => {
+                requests.lock().unwrap().push(payload.unwrap());
+                reply(204, Value::Null)
+            }
+            other => panic!("unexpected changelog request: {other:?}"),
+        })
+    }));
+    let key = json!({"key": "EX-1"});
+    let detail = client.call("detail", &key).unwrap();
+    assert_eq!(detail["changelog"], "Fixed a crash\nin the importer");
+    assert_eq!(detail["changelog_formatted"], false);
+    assert_eq!(row(&detail, "Changelog"), "Fixed a crash\nin the importer");
+
+    // Every transition that shows the field offers it, and it is never listed twice.
+    let issue = json!({"key": "EX-1", "status_id": "3"});
+    client
+        .call("prefetch_transitions", &json!({"issues": [issue]}))
+        .unwrap();
+    let options = client.call("transition_options", &issue).unwrap();
+    let offered: Vec<_> = options
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["changelog"] == true)
+        .collect();
+    assert_eq!(offered, [true, true, false]);
+    assert_eq!(options[1]["required"], json!([]));
+
+    client
+        .call(
+            "transition",
+            &json!({"key": "EX-1", "id": "111", "changelog": " Fixed a crash "}),
+        )
+        .unwrap();
+    assert!(client.call("cached_detail", &key).unwrap().is_null());
+    client.call("detail", &key).unwrap();
+    client
+        .call("changelog", &json!({"key": "EX-1", "text": "Edited"}))
+        .unwrap();
+    assert!(client.call("cached_detail", &key).unwrap().is_null());
+    client
+        .call("changelog", &json!({"key": "EX-1", "text": "  "}))
+        .unwrap();
+
+    let sent = sent.lock().unwrap();
+    let text = |value: &Value| value.pointer("/content/0/content/0/text").cloned();
+    assert_eq!(sent[0]["transition"]["id"], "111");
+    assert_eq!(
+        text(&sent[0]["fields"]["customfield_10530"]),
+        Some(json!("Fixed a crash"))
+    );
+    assert_eq!(
+        text(&sent[1]["fields"]["customfield_10530"]),
+        Some(json!("Edited"))
+    );
+    assert_eq!(sent[2], json!({"fields": {"customfield_10530": null}}));
+
+    // Lists and links cannot survive a plain-text edit, so the apps warn first.
+    let formatted = json!({"type": "doc", "content": [{"type": "bulletList", "content": [
+        {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Item"}]}]}
+    ]}]});
+    assert_eq!(plain_text(&formatted), ("Item".into(), true));
 }

@@ -45,7 +45,14 @@ fn resources(ico: &[u8]) -> Vec<u8> {
         let dir = &ico[6 + 16 * index as usize..][..16];
         let (size, offset) = (u32_at(dir, 8) as usize, u32_at(dir, 12) as usize);
         let id = index + 1;
-        entry(&mut out, RT_ICON, id, 0x1010, 0, &ico[offset..offset + size]);
+        entry(
+            &mut out,
+            RT_ICON,
+            id,
+            0x1010,
+            0,
+            &ico[offset..offset + size],
+        );
         // Same fields as the .ico directory entry, with a resource ID in place of the offset.
         group.extend_from_slice(&dir[..12]);
         group.extend_from_slice(&id.to_le_bytes());

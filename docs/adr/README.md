@@ -1,18 +1,19 @@
 # Architecture decision records
 
-An architecture decision record (ADR) is a short document about one significant decision: the situation that called for it, what was decided, the options that were turned down, and what follows from it. The code shows *what* JiraLight does. ADRs keep *why*, so a later change can weigh the original reasons instead of rediscovering them.
+An architecture decision record (ADR) is a short document about one significant decision: the situation that called for it, what was decided, the options that were turned down, and what follows from it. The code shows _what_ JiraLight does. ADRs keep _why_, so a later change can weigh the original reasons instead of rediscovering them.
 
 ## Decisions
 
-| ADR | Decision | Status |
-| --- | --- | --- |
-| [0001](0001-native-desktop-jira-client.md) | Native desktop interfaces with a shared Rust Jira client | Accepted |
-| [0002](0002-api-token-authentication.md) | Authenticate with Atlassian API tokens in the system credential store | Accepted |
-| [0003](0003-minimal-dependencies.md) | Keep the shared client's dependencies minimal | Accepted |
-| [0004](0004-caching.md) | Cache in memory for the session and keep viewer files for one day | Accepted |
-| [0005](0005-background-loading.md) | Load ahead in the background in small parallel batches | Accepted |
-| [0006](0006-comment-threads-and-mentions.md) | Show Jira comment threads and convert mentions in the shared client | Accepted |
-| [0007](0007-daily-work-total.md) | Count the daily work total from worklog entries | Accepted |
+| ADR                                          | Decision                                                              | Status   |
+| -------------------------------------------- | --------------------------------------------------------------------- | -------- |
+| [0001](0001-native-desktop-jira-client.md)   | Native desktop interfaces with a shared Rust Jira client              | Accepted |
+| [0002](0002-api-token-authentication.md)     | Authenticate with Atlassian API tokens in the system credential store | Accepted |
+| [0003](0003-minimal-dependencies.md)         | Keep the shared client's dependencies minimal                         | Accepted |
+| [0004](0004-caching.md)                      | Cache in memory for the session and keep viewer files for one day     | Accepted |
+| [0005](0005-background-loading.md)           | Load ahead in the background in small parallel batches                | Accepted |
+| [0006](0006-comment-threads-and-mentions.md) | Show Jira comment threads and convert mentions in the shared client   | Accepted |
+| [0007](0007-daily-work-total.md)             | Count the daily work total from worklog entries                       | Accepted |
+| [0008](0008-changelog-field.md)              | Offer the Changelog wherever a transition shows it                    | Accepted |
 
 ## When to write an ADR
 

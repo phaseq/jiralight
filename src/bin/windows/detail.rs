@@ -12,12 +12,14 @@ use windows_sys::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::rich::{Fonts, LinkHit, Paragraph, BOLD, TITLE};
-use super::{instance, wide, OPEN_IMAGE, REPLY};
+use super::{instance, wide, EDIT_CHANGELOG, OPEN_IMAGE, REPLY};
 
 /// Link target prefix for a comment's Reply action. The suffix is the comment's index.
 const REPLY_LINK: &str = "jiralight:reply:";
 /// Link target prefix for an inline image. The suffix is the image's line index.
 const IMAGE_LINK: &str = "jiralight:image:";
+/// Link target prefix for the Changelog row's Edit action. The suffix is always 0.
+const CHANGELOG_LINK: &str = "jiralight:changelog:";
 
 pub(super) struct Pane {
     lines: Vec<Line>,
@@ -36,6 +38,8 @@ enum Line {
         label: String,
         value: String,
         shaded: bool,
+        /// Shows an Edit link that posts `EDIT_CHANGELOG`.
+        editable: bool,
     },
     Comment {
         author: String,
@@ -193,8 +197,10 @@ impl Pane {
             self.line("Details", true);
             for (index, field) in fields.iter().enumerate() {
                 let value = text(&field[1]);
+                let label = text(&field[0]);
                 self.lines.push(Line::Property {
-                    label: text(&field[0]).into(),
+                    editable: label == "Changelog" && data["changelog"].is_string(),
+                    label: label.into(),
                     value: if value.is_empty() {
                         "—".into()
                     } else {
@@ -332,8 +338,15 @@ impl Pane {
                     label,
                     value,
                     shaded,
+                    editable,
                 } => {
                     SelectObject(dc, base);
+                    let action = wide("Edit");
+                    let mut action_size = SIZE::default();
+                    if *editable {
+                        let length = action.len() as i32 - 1;
+                        GetTextExtentPoint32W(dc, action.as_ptr(), length, &mut action_size);
+                    }
                     let label_box = RECT {
                         left: 20,
                         right: label_column - 8,
@@ -342,7 +355,7 @@ impl Pane {
                     };
                     let value_box = RECT {
                         left: label_column,
-                        right: right - 6,
+                        right: right - 6 - if *editable { action_size.cx + 12 } else { 0 },
                         top: top + 5,
                         bottom: bounds.bottom,
                     };
@@ -362,6 +375,19 @@ impl Pane {
                     }
                     draw_text(dc, label, label_box, muted);
                     draw_text(dc, value, value_box, regular);
+                    if *editable && top < bounds.bottom && top + row_height > 0 {
+                        let link = RECT {
+                            left: right - 8 - action_size.cx,
+                            right: right - 6,
+                            top: top + 5,
+                            bottom: top + 5 + action_size.cy,
+                        };
+                        draw_text(dc, "Edit", link, GetSysColor(COLOR_HOTLIGHT));
+                        self.links.push(LinkHit {
+                            rect: link,
+                            target: format!("{CHANGELOG_LINK}0").into(),
+                        });
+                    }
                     top += row_height;
                 }
                 Line::Comment {
@@ -590,12 +616,16 @@ unsafe extern "system" fn proc(
                         y: (lparam >> 16) as i16 as i32,
                     };
                     if let Some(url) = pane.link_at(point) {
-                        let action = [(REPLY_LINK, REPLY), (IMAGE_LINK, OPEN_IMAGE)]
-                            .into_iter()
-                            .find_map(|(prefix, message)| {
-                                let index = url.strip_prefix(prefix)?.parse::<usize>().ok()?;
-                                Some((message, index))
-                            });
+                        let action = [
+                            (REPLY_LINK, REPLY),
+                            (IMAGE_LINK, OPEN_IMAGE),
+                            (CHANGELOG_LINK, EDIT_CHANGELOG),
+                        ]
+                        .into_iter()
+                        .find_map(|(prefix, message)| {
+                            let index = url.strip_prefix(prefix)?.parse::<usize>().ok()?;
+                            Some((message, index))
+                        });
                         if let Some((message, index)) = action {
                             PostMessageW(GetParent(window), message, index, 0);
                         } else if url.starts_with("https://") || url.starts_with("http://") {

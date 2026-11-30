@@ -56,6 +56,9 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private var detailRequest: DispatchWorkItem?
     private var imageViews: [String: [ImageHolder]] = [:]
     private var attachmentNames: [String: String] = [:]
+    /// The shown issue's Changelog as plain text, or nil when it is unknown or the board has none.
+    private var changelog: String?
+    private var changelogFormatted = false
     /// Cached files from `attachment_file`, by attachment ID.
     private var openedFiles: [String: URL] = [:]
     /// The issue whose files Quick Look lists.
@@ -581,6 +584,8 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         previews.cancelAllOperations()
         imageViews.removeAll()
         bulkButton = nil
+        changelog = nil
+        changelogFormatted = false
         for view in detail.arrangedSubviews { detail.removeArrangedSubview(view); view.removeFromSuperview() }
         detailScroll.contentView.scroll(to: .zero)
         detailScroll.reflectScrolledClipView(detailScroll.contentView)
@@ -623,8 +628,20 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
 
     private func showFields(_ fields: [[String]]) {
         let rows: [[NSView]] = fields.filter { $0.count == 2 }.map { field in
-            [wrappingLabel(field[0], style: .systemFont(ofSize: 12, weight: .medium), color: .secondaryLabelColor),
-             wrappingLabel(field[1].isEmpty ? "—" : field[1])]
+            let value = wrappingLabel(field[1].isEmpty ? "—" : field[1])
+            var shown: NSView = value
+            if field[0] == "Changelog" && changelog != nil {
+                let edit = button("Edit…", #selector(editChangelog))
+                edit.isBordered = false
+                edit.contentTintColor = .linkColor
+                edit.setAccessibilityLabel("Edit Changelog")
+                edit.setContentHuggingPriority(.required, for: .horizontal)
+                let row = horizontal([value, NSView(), edit])
+                row.alignment = .firstBaseline
+                shown = row
+            }
+            return [wrappingLabel(field[0], style: .systemFont(ofSize: 12, weight: .medium), color: .secondaryLabelColor),
+                    shown]
         }
         guard !rows.isEmpty else { return }
         title("Details")
@@ -685,6 +702,8 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         showIssueHeader(issue)
         title("Description")
         showBlocks(issue["description"] as? [JSONObject] ?? [], empty: "No description.", ticket: ticket)
+        changelog = issue["changelog"] as? String
+        changelogFormatted = issue["changelog_formatted"] as? Bool == true
         showFields(issue["fields"] as? [[String]] ?? [])
         showAttachments(issue["attachments"] as? [JSONObject] ?? [])
 
@@ -1066,13 +1085,14 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         }
     }
 
-    private func composeComment(title: String, button: String, note: String = "", text: String = "") -> String? {
+    private func composeComment(title: String, button: String, note: String = "", text: String = "",
+                                mentions: Bool = true) -> String? {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = note
         alert.addButton(withTitle: button)
         alert.addButton(withTitle: "Cancel")
-        let composer = CommentComposer(text: text, people: people, hint: peopleStatus)
+        let composer = CommentComposer(text: text, people: mentions ? people : [], hint: mentions ? peopleStatus : "")
         let editor = composer.editor
         alert.accessoryView = composer
         alert.window.initialFirstResponder = editor
@@ -1186,6 +1206,8 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             return
         }
         var entries: [(String, NSControl)] = []
+        // A workflow validator can require the Changelog, so offer it whenever Jira shows it.
+        let changelogField = selection["changelog"] as? Bool == true ? multilineInput(changelog ?? "") : nil
         for field in required {
             let name = field["label"] as? String ?? "Required field"
             if field["kind"] as? String == "choice" {
@@ -1200,7 +1222,10 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 entries.append((name, input("")))
             }
         }
-        if !entries.isEmpty && !showForm("Required Transition Fields", button: "Move Issue", fields: entries) { return }
+        if let changelogField { entries.append(("Changelog", changelogField)) }
+        let state = selection["status"] as? String ?? "the new state"
+        let formTitle = required.isEmpty ? "Move \(key) to \(state)" : "Required Transition Fields"
+        if !entries.isEmpty && !showForm(formTitle, button: "Move Issue", fields: entries) { return }
         var values: JSONObject = [:]
         for (index, field) in required.enumerated() {
             guard let key = field["key"] as? String, let kind = field["kind"] as? String else { continue }
@@ -1212,7 +1237,40 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 values[key] = ["kind": kind, "value": control.stringValue]
             }
         }
-        mutate("transition", ["key": key, "id": id, "fields": values], message: "Issue moved.")
+        var args: JSONObject = ["key": key, "id": id, "fields": values]
+        if let text = changelogField?.stringValue, changed(text, from: changelog) { args["changelog"] = text }
+        mutate("transition", args, message: "Issue moved.")
+    }
+
+    /// Whether edited text differs from a field's known value. An unknown value counts
+    /// as empty, so a field that was never loaded is not cleared by accident.
+    private func changed(_ text: String, from current: String?) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            != (current ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @objc private func editChangelog() {
+        guard let key = selectedKey, !editingIssue, let current = changelog else { return }
+        let note = changelogFormatted ? "Saving replaces the Jira formatting of this changelog with plain text." : ""
+        guard let text = composeComment(title: "Changelog for \(key)", button: "Save", note: note,
+                                        text: current, mentions: false),
+              changed(text, from: current) else { return }
+        editingIssue = true
+        updateActions()
+        setNotice("Saving to Jira…")
+        request("changelog", ["key": key, "text": text]) { [weak self] result in
+            guard let self else { return }
+            self.editingIssue = false
+            self.updateActions()
+            switch result {
+            case .success:
+                self.setNotice("Changelog saved.")
+                if self.selectedKey == key { self.loadDetail(keepingPosition: true) }
+            case .failure(let error):
+                self.setNotice(error.localizedDescription)
+                self.showError(error)
+            }
+        }
     }
 
     private func mutate(_ operation: String, _ args: JSONObject, message: String, refreshBoard: Bool = true) {
@@ -1235,6 +1293,16 @@ final class JiraWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 self.showError(error)
             }
         }
+    }
+
+    /// A text field that wraps over several lines. Option-Return starts a new line.
+    private func multilineInput(_ text: String) -> NSTextField {
+        let field = input(text)
+        field.usesSingleLineMode = false
+        field.cell?.wraps = true
+        field.cell?.isScrollable = false
+        field.heightAnchor.constraint(equalToConstant: 56).isActive = true
+        return field
     }
 
     private func input(_ text: String, placeholder: String = "") -> NSTextField {
