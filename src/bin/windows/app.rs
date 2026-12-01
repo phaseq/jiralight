@@ -40,6 +40,7 @@ const REPLY: u32 = WM_APP + 4;
 const OPEN_IMAGE: u32 = WM_APP + 5;
 /// Posted by the detail pane when someone chooses Edit on the Changelog row.
 const EDIT_CHANGELOG: u32 = WM_APP + 6;
+const LAYOUT: u32 = WM_APP + 7;
 const TODAY_TIMER: usize = 1;
 const SPRINT: u16 = 101;
 const ASSIGNEE: u16 = 102;
@@ -397,17 +398,19 @@ impl App {
         };
         let right = (rect.right - left - 12).max(0);
         let height = rect.bottom;
-        let picker_width = (left - 182).clamp(80, 326);
+        // Leave enough room for the filters and their labels at the top of
+        // the issue list. These widths include native button padding.
+        let picker_width = (left - 202).clamp(80, 326);
         let sprint_width = picker_width * 3 / 5;
         let assignee_width = picker_width - sprint_width;
         for (handle, x, y, width, control_height) in [
             (c.sprint, 12, 12, sprint_width, 212),
             (c.assignee, 20 + sprint_width, 12, assignee_width, 212),
-            (c.refresh, 28 + picker_width, 12, 60, 26),
-            (c.settings, 96 + picker_width, 12, 74, 26),
-            (c.status, 12, 46, 118, 26),
-            (c.points, 138, 46, 108, 26),
-            (c.work, 254, 46, 94, 26),
+            (c.refresh, 28 + picker_width, 12, 72, 26),
+            (c.settings, 108 + picker_width, 12, 82, 26),
+            (c.status, 12, 46, 128, 26),
+            (c.points, 148, 46, 120, 26),
+            (c.work, 276, 46, 104, 26),
         ] {
             MoveWindow(handle, x, y, width, control_height, 1);
         }
@@ -425,14 +428,17 @@ impl App {
             1,
             (left - 410).max(124) as LPARAM,
         );
+        // Resizing can paint the owner-data list while App is still borrowed,
+        // so Win32 cannot retrieve the cell text until the next paint.
+        InvalidateRect(c.list, null(), 1);
         if details_open {
-            let picker = (right - 190).max(50);
-            MoveWindow(c.comment, left + right - 320, 12, 106, 26, 1);
-            MoveWindow(c.live, left + right - 206, 12, 98, 26, 1);
-            MoveWindow(c.close_details, left + right - 100, 12, 100, 26, 1);
+            let picker = (right - 218).max(50);
+            MoveWindow(c.comment, left + right - 372, 12, 128, 26, 1);
+            MoveWindow(c.live, left + right - 234, 12, 112, 26, 1);
+            MoveWindow(c.close_details, left + right - 112, 12, 112, 26, 1);
             MoveWindow(c.attachments, left, 46, picker, 212, 1);
-            MoveWindow(c.download, left + picker + 6, 46, 87, 26, 1);
-            MoveWindow(c.download_all, left + picker + 99, 46, 91, 26, 1);
+            MoveWindow(c.download, left + picker + 6, 46, 98, 26, 1);
+            MoveWindow(c.download_all, left + picker + 110, 46, 108, 26, 1);
             MoveWindow(c.detail, left, 80, right, (height - 111).max(40), 1);
         }
         let visibility = if details_open { SW_SHOWNA } else { SW_HIDE };
@@ -1649,7 +1655,7 @@ impl App {
     }
     fn redraw_detail(&self) {
         unsafe {
-            InvalidateRect(self.controls.detail, null(), 1);
+            InvalidateRect(self.controls.detail, null(), 0);
         }
     }
     fn notice(&self, message: &str) {
@@ -1669,6 +1675,13 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // WM_DESTROY must not depend on borrowing App: a close can arrive while a
+    // command handler holds that borrow, which otherwise prevents the message
+    // loop from receiving WM_QUIT.
+    if message == WM_DESTROY {
+        PostQuitMessage(0);
+        return 0;
+    }
     if message == WM_NCCREATE {
         let create = &*(lparam as *const CREATESTRUCTW);
         SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -1682,6 +1695,10 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
                 WM_SIZE => {
+                    app.layout();
+                    return 0;
+                }
+                LAYOUT => {
                     app.layout();
                     return 0;
                 }
@@ -1713,12 +1730,6 @@ unsafe extern "system" fn window_proc(
                 WM_TIMECHANGE => app.refresh_today(true),
                 WM_COMMAND => app.command(wparam),
                 RESPONSE => {}
-                WM_DESTROY => {
-                    // Releasing the session deletes viewer files cached for more than a day.
-                    app.client = None;
-                    PostQuitMessage(0);
-                    return 0;
-                }
                 _ => return DefWindowProcW(window, message, wparam, lparam),
             }
             while let Ok(result) = app.responses.try_recv() {
@@ -1726,6 +1737,11 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
+    }
+    if message == WM_SIZE {
+        // A resize can arrive during an App callback. Retry after it returns.
+        PostMessageW(window, LAYOUT, 0, 0);
+        return 0;
     }
     DefWindowProcW(window, message, wparam, lparam)
 }

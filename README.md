@@ -43,5 +43,4 @@ Select an attachment to save it to disk. **Download All** saves the issue's atta
 
 ## Known gaps
 
-- The Windows executable builds, but has not been run against Jira.
 - Posting a threaded reply relies on an undocumented Jira field ([ADR 0006](docs/adr/0006-comment-threads-and-mentions.md)). Reading threads was checked against a live site; posting one has not been confirmed. If Jira adds the reply as a new comment instead, JiraLight says so.

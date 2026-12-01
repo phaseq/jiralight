@@ -127,7 +127,6 @@ impl Pane {
             hInstance: instance(),
             lpfnWndProc: Some(proc),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             ..zeroed()
         };
         RegisterClassW(&class);
@@ -318,6 +317,70 @@ impl Pane {
         let dc = BeginPaint(window, &mut paint);
         let mut bounds: RECT = zeroed();
         GetClientRect(window, &mut bounds);
+        if dc.is_null() || bounds.right <= 0 || bounds.bottom <= 0 {
+            EndPaint(window, &paint);
+            return;
+        }
+
+        // Compose the background and content off-screen so scrolling never
+        // exposes a cleared viewport while the issue is being drawn.
+        let buffer = CreateCompatibleDC(dc);
+        let bitmap = if buffer.is_null() {
+            null_mut()
+        } else {
+            CreateCompatibleBitmap(dc, bounds.right, bounds.bottom)
+        };
+        let previous = if bitmap.is_null() {
+            null_mut()
+        } else {
+            SelectObject(buffer, bitmap)
+        };
+        if previous.is_null() {
+            self.draw(dc, bounds);
+        } else {
+            self.draw(buffer, bounds);
+            let dirty = paint.rcPaint;
+            BitBlt(
+                dc,
+                dirty.left,
+                dirty.top,
+                dirty.right - dirty.left,
+                dirty.bottom - dirty.top,
+                buffer,
+                dirty.left,
+                dirty.top,
+                SRCCOPY,
+            );
+            SelectObject(buffer, previous);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !buffer.is_null() {
+            DeleteDC(buffer);
+        }
+        EndPaint(window, &paint);
+
+        let info = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+            nMin: 0,
+            nMax: (self.height - 1).max(0),
+            nPage: bounds.bottom as u32,
+            nPos: self.scroll,
+            nTrackPos: 0,
+        };
+        SetScrollInfo(window, SB_VERT, &info, 1);
+        let clamped = self.scroll.min((self.height - bounds.bottom).max(0));
+        if clamped != self.scroll {
+            self.scroll = clamped;
+            self.links.clear();
+            InvalidateRect(window, null(), 0);
+        }
+    }
+
+    unsafe fn draw(&mut self, dc: HDC, bounds: RECT) {
+        FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
         let base = GetStockObject(DEFAULT_GUI_FONT);
@@ -525,27 +588,10 @@ impl Pane {
             }
         }
         self.height = top + self.scroll + 12;
-        SelectObject(dc, old_font);
         if !graphics.is_null() {
             GdipDeleteGraphics(graphics);
         }
-        EndPaint(window, &paint);
-        let info = SCROLLINFO {
-            cbSize: size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
-            nMin: 0,
-            nMax: (self.height - 1).max(0),
-            nPage: bounds.bottom.max(0) as u32,
-            nPos: self.scroll,
-            nTrackPos: 0,
-        };
-        SetScrollInfo(window, SB_VERT, &info, 1);
-        let clamped = self.scroll.min((self.height - bounds.bottom).max(0));
-        if clamped != self.scroll {
-            self.scroll = clamped;
-            self.links.clear();
-            InvalidateRect(window, null(), 1);
-        }
+        SelectObject(dc, old_font);
     }
 
     unsafe fn scroll(&mut self, window: HWND, message: u32, parameter: WPARAM) {
@@ -574,7 +620,7 @@ impl Pane {
         self.scroll = next.clamp(0, (self.height - info.nPage as i32).max(0));
         if self.scroll != current {
             self.links.clear();
-            InvalidateRect(window, null(), 1);
+            InvalidateRect(window, null(), 0);
         }
     }
 }
@@ -585,6 +631,10 @@ unsafe extern "system" fn proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_ERASEBKGND {
+        // WM_PAINT draws the background as part of the same frame.
+        return 1;
+    }
     if message == WM_NCCREATE {
         let create = &*(lparam as *const CREATESTRUCTW);
         SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -599,7 +649,7 @@ unsafe extern "system" fn proc(
                 }
                 WM_SIZE => {
                     pane.links.clear();
-                    InvalidateRect(window, null(), 1);
+                    InvalidateRect(window, null(), 0);
                 }
                 WM_SETCURSOR if lparam as u16 == HTCLIENT as u16 => {
                     let mut point = POINT::default();

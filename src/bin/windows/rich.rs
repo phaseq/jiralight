@@ -13,11 +13,12 @@ const ITALIC: usize = 2;
 const CODE: usize = 4;
 const STRIKE: usize = 8;
 pub(super) const TITLE: usize = 16;
+const UNDERLINE: usize = 32;
 
 pub(super) struct Fonts {
     base: HFONT,
     template: LOGFONTW,
-    variants: [HFONT; 32],
+    variants: [HFONT; 64],
 }
 
 impl Fonts {
@@ -31,7 +32,7 @@ impl Fonts {
         Self {
             base,
             template,
-            variants: [null_mut(); 32],
+            variants: [null_mut(); 64],
         }
     }
 
@@ -50,6 +51,9 @@ impl Fonts {
             }
             if style & STRIKE != 0 {
                 attributes.lfStrikeOut = 1;
+            }
+            if style & UNDERLINE != 0 {
+                attributes.lfUnderline = 1;
             }
             if style & TITLE != 0 {
                 attributes.lfHeight = -20;
@@ -142,9 +146,13 @@ impl Paragraph {
                 if style == Style::Code || run["code"] == true {
                     font |= CODE;
                 }
+                let href = run["href"].as_str().map(Rc::from);
+                if href.is_some() {
+                    font |= UNDERLINE;
+                }
                 Run {
                     text: encoded(run["text"].as_str().unwrap_or_default()),
-                    href: run["href"].as_str().map(Rc::from),
+                    href,
                     font,
                 }
             })
@@ -268,12 +276,6 @@ impl Paragraph {
                         right: span.left + span.width,
                         bottom: span.top + ROW,
                     };
-                    let underline = RECT {
-                        top: span.top + 14,
-                        bottom: span.top + 15,
-                        ..rect
-                    };
-                    FillRect(dc, &underline, GetSysColorBrush(COLOR_HOTLIGHT));
                     links.push(LinkHit {
                         rect,
                         target: Rc::clone(target),
