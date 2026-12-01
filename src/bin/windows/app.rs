@@ -108,7 +108,10 @@ pub fn run() {
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
                 if message.message == WM_KEYDOWN
                     && message.wParam == VK_ESCAPE as WPARAM
-                    && message.hwnd == state.borrow().controls.list
+                    && {
+                        let app = state.borrow();
+                        [app.controls.list, app.controls.detail].contains(&message.hwnd)
+                    }
                 {
                     SendMessageW(window, WM_COMMAND, CLOSE_DETAILS as WPARAM, 0);
                 } else if IsDialogMessageW(window, &message) == 0 {
