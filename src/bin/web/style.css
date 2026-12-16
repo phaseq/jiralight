@@ -1,0 +1,102 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f3f5f8;
+  --surface: #fff;
+  --soft: #f5f7fb;
+  --line: #dbe1eb;
+  --text: #19263a;
+  --muted: #526379;
+  --accent: #244cb8;
+  --on-accent: #fff;
+  --selected: #e8efff;
+  --danger: #a62232;
+  font: 15px/1.5 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #121721; --surface: #1b2331; --soft: #202a3b; --line: #36435a; --text: #eff3fb; --muted: #b2bfd2; --accent: #a5beff; --on-accent: #152244; --selected: #283e63; --danger: #ff9aab; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+[hidden] { display: none !important; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.topbar { background: var(--surface); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; padding: 14px clamp(16px, 3vw, 42px); gap: 12px; }
+.brand { font-size: 1.27rem; letter-spacing: -.035em; }
+.top-actions, .filters, .button-row, .form-header { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.top-actions span { color: var(--muted); margin-right: 8px; }
+main { padding: 0 clamp(16px, 3vw, 42px) 25px; }
+#notice { margin: 9px 0; min-height: 1.5em; color: var(--muted); }
+#workspace { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+.board, .issue { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 19px; min-width: 0; }
+.issue { overflow: auto; overflow-wrap: anywhere; }
+h1, h2, h3 { line-height: 1.25; margin: 0 0 .65em; }
+h1 { font-size: 1.5rem; letter-spacing: -.025em; }
+h2 { font-size: 1.25rem; }
+h3 { font-size: 1.03rem; }
+p { margin: 0 0 .65em; }
+.muted, small, time { color: var(--muted); }
+a { color: var(--accent); text-underline-offset: .15em; }
+button, select, input, textarea { font: inherit; color: inherit; }
+button, select, input, textarea { border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+button, select { padding: 5px 9px; }
+button { cursor: pointer; }
+button:hover:not(:disabled), .selected { background: var(--selected); }
+button:disabled { opacity: .58; cursor: default; }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+button.primary:hover:not(:disabled) { filter: brightness(.9); background: var(--accent); }
+button.link { border: 0; background: transparent; padding: 0; color: var(--accent); text-align: left; text-decoration: underline; text-underline-offset: .15em; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.filters { margin: 0 0 14px; }
+.filters label { display: flex; gap: 6px; align-items: center; color: var(--muted); }
+.filters select { max-width: 240px; color: var(--text); }
+.table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+table { border-collapse: separate; border-spacing: 0; width: 100%; }
+th, td { padding: 8px 9px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+thead th { background: var(--soft); position: sticky; top: 0; z-index: 1; white-space: nowrap; color: var(--muted); font-size: .85rem; }
+tbody tr:last-child td { border-bottom: 0; }
+.issue-key { font-weight: 650; white-space: nowrap; }
+td .link { max-width: 100%; }
+.points-input { width: 4.5rem; padding: 3px 4px; }
+.edit-state, .log-work { white-space: nowrap; }
+.log-work { padding: 2px 8px; }
+tr.row-form td { background: var(--soft); padding: 13px; }
+form { display: grid; gap: 11px; }
+form label { display: grid; gap: 4px; }
+.fields { display: grid; gap: 11px; }
+.fields:empty { display: none; }
+input, textarea { padding: 7px 9px; max-width: 100%; }
+textarea { min-height: 100px; resize: vertical; }
+form .button-row { margin-top: 3px; }
+dialog { width: min(460px, calc(100% - 32px)); border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--text); padding: 20px; }
+dialog::backdrop { background: #10182785; }
+.form-header { justify-content: space-between; }
+.form-header h2 { margin: 0; }
+.issue section { margin-top: 19px; }
+.issue-meta { margin-bottom: 5px; }
+dl { display: grid; grid-template-columns: minmax(85px, max-content) 1fr; gap: 4px 13px; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; white-space: pre-wrap; }
+.rich-text p, blockquote, pre { margin: 0 0 .7em; }
+blockquote { border-inline-start: 3px solid var(--line); padding-inline-start: 12px; }
+pre { white-space: pre-wrap; background: var(--soft); border-radius: 6px; padding: 9px; }
+.media { margin: 0 0 .7em; }
+.rich-text img { display: block; max-width: 100%; height: auto; max-height: 540px; object-fit: contain; margin: 6px 0 10px; border-radius: 5px; }
+.comment { border-top: 1px solid var(--line); padding: 11px 0 7px; }
+.comment.reply { margin-left: 18px; padding-left: 12px; border-left: 2px solid var(--line); }
+.comment-head { display: flex; flex-wrap: wrap; gap: 9px; align-items: baseline; margin-bottom: 5px; }
+.composer pre { background: var(--surface); }
+.composer { border: 1px solid var(--line); border-radius: 8px; background: var(--soft); padding: 12px; margin-bottom: 12px; }
+.error { color: var(--danger); }
+.error:empty { display: none; }
+/* Side by side, the page fills the window and only the table and the issue scroll. */
+@media (min-width: 1020.02px) {
+  body { height: 100dvh; display: flex; flex-direction: column; }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #workspace { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  .board, .issue { max-height: 100%; }
+  .board { display: flex; flex-direction: column; }
+  .table-wrap { min-height: 0; }
+}
+@media (max-width: 1020px) {
+  #workspace { grid-template-columns: 1fr; }
+  .table-wrap { max-height: 53vh; }
+}

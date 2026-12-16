@@ -166,16 +166,14 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
     assert_eq!(issues["issues"][0]["priority"], "High");
     assert_eq!(issues["issues"][1]["key"], "EX-2");
     let issue = json!({"key": "EX-1", "status_id": "10"});
-    assert!(client.call("transition_options", &issue).unwrap().is_null());
     let batch = json!({"issues": [issue]});
-    client.call("prefetch_transitions", &batch).unwrap();
-    client.call("prefetch_transitions", &batch).unwrap();
-    let transitions = client.call("transition_options", &issue).unwrap();
+    let transitions = client.call("transition_options", &batch).unwrap();
+    // The fixture accepts one transition request, so the second call uses the cache.
     assert_eq!(
         transitions,
-        client.call("transition_options", &issue).unwrap()
+        client.call("transition_options", &batch).unwrap()
     );
-    let option = &transitions[0]["required"][0]["options"][0];
+    let option = &transitions["EX-1"]["options"][0]["required"][0]["options"][0];
     assert_eq!(option["label"], "Fixed");
     client
         .call(
@@ -185,7 +183,6 @@ fn sprint_workflow_uses_board_fields_and_valid_jira_payloads() {
             }}),
         )
         .unwrap();
-    assert!(client.call("transition_options", &issue).unwrap().is_null());
     client
         .call("points", &json!({"key": "EX-1", "value": "5"}))
         .unwrap();
@@ -263,7 +260,7 @@ fn detail_returns_before_inline_media_probes_and_preserves_partial_comments() {
     }));
     let detail = client.call("detail", &json!({"key": "EX-1"})).unwrap();
     assert_eq!(probe_count.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert_eq!(detail["description"][1]["kind"], "pending_image");
+    assert_eq!(detail["description"][1]["kind"], "pending_media");
     assert_eq!(detail["description"][1]["id"], MEDIA_ID);
     assert_eq!(detail["comments"][0]["blocks"][1]["id"], MEDIA_ID);
     assert_eq!(detail["comments"][1]["author"], "Morgan");
@@ -402,8 +399,8 @@ fn refresh_clears_issues_while_board_loads_and_edits_keep_them() {
 
 #[test]
 fn detail_preserves_formatting_and_safe_link_targets() {
-    let mut images = media::Images::new("https://example.atlassian.net", &[]);
-    let blocks = images.blocks(&json!({"type": "doc", "content": [
+    let mut media = media::Media::new("https://example.atlassian.net", &[]);
+    let blocks = media.blocks(&json!({"type": "doc", "content": [
         {"type": "heading", "content": [{"type": "text", "text": "Acceptance criteria"}]},
         {"type": "paragraph", "content": [
             {"type": "text", "text": "Ask ", "marks": [{"type":"strong"}]},
@@ -419,7 +416,7 @@ fn detail_preserves_formatting_and_safe_link_targets() {
         {"type": "codeBlock", "content": [{"type": "text", "text": "  cargo test\n  ./verify"}]},
         {"type": "mediaSingle", "content": [{"type":"media", "attrs": {"id": MEDIA_ID, "alt": "Unknown image"}}]}
     ]}));
-    assert_eq!(blocks.as_array().unwrap().len(), 3);
+    assert_eq!(blocks.as_array().unwrap().len(), 4);
     assert_eq!(blocks[0]["style"], "heading");
     assert_eq!(blocks[1]["runs"][0]["bold"], true);
     assert_eq!(blocks[1]["runs"][1]["text"], "@Alex");
@@ -446,6 +443,103 @@ fn detail_preserves_formatting_and_safe_link_targets() {
     assert!(blocks[1]["text"].as_str().unwrap().ends_with("Unsafe link"));
     assert_eq!(blocks[2]["style"], "code");
     assert_eq!(blocks[2]["text"], "  cargo test\n  ./verify");
+    // Media that matches no attachment stays visible under its name.
+    assert_eq!(
+        blocks[3],
+        json!({"kind": "pending_media", "id": MEDIA_ID, "alt": "Unknown image"})
+    );
+}
+
+#[test]
+fn embedded_files_become_attachment_links_in_place() {
+    let attachments = [
+        json!({"id": "19", "filename": "figure.png", "mimeType": "image/png"}),
+        json!({"id": "20", "filename": "part.zip", "mimeType": "application/zip"}),
+        json!({"id": "21", "filename": "same.csb", "mimeType": "application/octet-stream"}),
+        json!({"id": "22", "filename": "same.csb", "mimeType": "application/octet-stream"}),
+    ];
+    let embed = |kind: &str, alt: Value| json!({"type": kind, "attrs": {"id": MEDIA_ID, "type": "file", "alt": alt}});
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let mut media = media::Media::new("https://example.atlassian.net", &attachments);
+    let blocks = media.blocks(&json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [
+            text("Open "), embed("mediaInline", Value::Null), text(" or "),
+            embed("mediaInline", json!("figure.png")), text(" first.")
+        ]},
+        {"type": "mediaGroup", "content": [embed("media", json!("part.zip"))]},
+        {"type": "mediaSingle", "content": [embed("media", json!("figure.png"))]},
+        {"type": "mediaGroup", "content": [embed("media", json!("same.csb"))]},
+        {"type": "bulletList", "content": [{"type": "listItem", "content": [
+            {"type": "mediaGroup", "content": [embed("media", json!("part.zip"))]}
+        ]}]},
+        {"type": "table", "content": [{"type": "tableRow", "content": [
+            {"type": "tableCell", "content": [{"type": "paragraph", "content": [text("Input")]}]},
+            {"type": "tableCell", "content": [embed("media", json!("part.zip"))]}
+        ]}]},
+        {"type": "mediaSingle", "content": [{"type": "media", "attrs": {
+            "type": "external", "url": "https://example.com/a.png", "alt": "Elsewhere"
+        }}]}
+    ]}));
+
+    // A file inside a sentence keeps the sentence in one block, even when it is an image.
+    assert_eq!(blocks[0]["text"], "Open Attachment or figure.png first.");
+    assert_eq!(blocks[0]["runs"][1]["media"], MEDIA_ID);
+    assert_eq!(blocks[0]["runs"][3]["attachment"], "19");
+    assert_eq!(
+        blocks[1]["runs"],
+        json!([{"text": "part.zip", "attachment": "20"}])
+    );
+    assert_eq!(
+        blocks[2],
+        json!({"kind": "image", "id": "19", "alt": "figure.png"})
+    );
+    // The name does not say which of two attachments is meant, so the media ID decides.
+    assert_eq!(blocks[3]["kind"], "pending_media");
+    assert_eq!(blocks[4]["text"], "• part.zip");
+    assert_eq!(blocks[5]["style"], "table_row");
+    assert_eq!(blocks[5]["text"], "Input  │  part.zip");
+    assert_eq!(blocks[6]["runs"][0]["href"], "https://example.com/a.png");
+    assert_eq!(blocks.as_array().unwrap().len(), 7);
+    // The lookup covers every attachment, not only images.
+    assert_eq!(
+        media.plan(),
+        json!({"ids": [MEDIA_ID], "attachments": ["19", "20", "21", "22"]})
+    );
+}
+
+#[test]
+fn transition_lookups_reuse_results_per_status_and_retry_failures() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields::default());
+    client.fixture = Some(Box::new(move |method, path, _, _| {
+        assert_eq!(method, "GET");
+        let request = seen.fetch_add(1, Ordering::Relaxed);
+        if path == "/rest/api/3/issue/EX-2/transitions" && request < 2 {
+            return Ok(reply(429, json!({})));
+        }
+        Ok(reply(
+            200,
+            json!({"transitions": [{"id": "1", "name": "Go", "to": {"name": "Done"}}]}),
+        ))
+    }));
+    let issue = |key: &str, status: &str| json!({"key": key, "status_id": status});
+    let load = |issues: Value| {
+        client
+            .call("transition_options", &json!({"issues": issues}))
+            .unwrap()
+    };
+    // One failure does not hide the other issue's states.
+    let first = load(json!([issue("EX-1", "3"), issue("EX-2", "3")]));
+    assert_eq!(first["EX-1"]["options"][0]["status"], "Done");
+    assert!(first["EX-2"]["error"].as_str().unwrap().contains("429"));
+    let second = load(json!([issue("EX-1", "3"), issue("EX-2", "3")]));
+    assert_eq!(second["EX-2"]["options"][0]["status"], "Done");
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
+    load(json!([issue("EX-1", "4")]));
+    assert_eq!(requests.load(Ordering::Relaxed), 4);
 }
 
 #[test]
@@ -659,7 +753,25 @@ fn comments_follow_jira_threads_and_replies_mention_the_author() {
     let blank = json!({"key": "EX-1", "text": "  "});
     assert!(client.call("comment", &blank).is_err());
 
+    let prepared = client
+        .call(
+            "prepare_comment",
+            &json!({"text": "**One**\r\nTwo\r\n\r\nThree"}),
+        )
+        .unwrap();
+    assert_eq!(prepared["blocks"][0]["text"], "One\nTwo");
+    assert_eq!(prepared["blocks"][0]["runs"][0]["bold"], true);
+    assert_eq!(prepared["blocks"][0]["paragraph_end"], true);
+    assert_eq!(prepared["blocks"][1]["text"], "Three");
+    client
+        .call(
+            "comment",
+            &json!({"key": "EX-1", "prepared_body": prepared["body"]}),
+        )
+        .unwrap();
+
     let posted = posted.lock().unwrap();
+    assert_eq!(posted[2]["body"], prepared["body"]);
     assert_eq!(posted[0]["parentId"], 1);
     assert_eq!(
         posted[0]["body"]["content"][0]["content"],
@@ -879,10 +991,10 @@ fn changelog_is_shown_edited_and_offered_on_transitions() {
 
     // Every transition that shows the field offers it, and it is never listed twice.
     let issue = json!({"key": "EX-1", "status_id": "3"});
-    client
-        .call("prefetch_transitions", &json!({"issues": [issue]}))
+    let options = client
+        .call("transition_options", &json!({"issues": [issue]}))
         .unwrap();
-    let options = client.call("transition_options", &issue).unwrap();
+    let options = &options["EX-1"]["options"];
     let offered: Vec<_> = options
         .as_array()
         .unwrap()
@@ -1022,7 +1134,7 @@ fn prefetch_caches_sprint_details_with_two_requests_and_no_images() {
     let partial = client.call("detail", &json!({"key": "EX-3"})).unwrap();
     assert_eq!(partial["comments"].as_array().unwrap().len(), 2);
     let pictured = client.call("detail", &json!({"key": "EX-1"})).unwrap();
-    assert_eq!(pictured["description"][0]["kind"], "pending_image");
+    assert_eq!(pictured["description"][0]["kind"], "pending_media");
     assert!(client
         .call("cached_detail", &json!({"key": "EX-4"}))
         .unwrap()

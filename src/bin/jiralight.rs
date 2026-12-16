@@ -1,15 +1,16 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#[path = "web/server.rs"]
+mod server;
 
-#[cfg(target_os = "windows")]
-#[path = "windows/app.rs"]
-mod app;
-
-#[cfg(target_os = "windows")]
-fn main() {
-    app::run();
-}
-
-#[cfg(not(target_os = "windows"))]
-fn main() {
-    eprintln!("Build the AppKit application with macos/build.sh.");
+fn main() -> std::process::ExitCode {
+    if std::env::args_os().len() > 1 {
+        eprintln!("Usage: jiralight");
+        return std::process::ExitCode::FAILURE;
+    }
+    match server::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("JiraLight: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }

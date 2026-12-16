@@ -1,4 +1,5 @@
 mod cache;
+mod comment;
 mod download;
 mod media;
 mod people;
@@ -12,7 +13,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use jiff::{tz::TimeZone, Timestamp};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
 use std::sync::Mutex;
 use std::time::Duration;
 use ureq::http::{Response, Uri};
@@ -124,7 +124,6 @@ impl Client {
             "sprints" => self.sprints(data["selected"].as_u64().filter(|id| *id != 0)),
             "clear_cache" => {
                 self.cache.clear();
-                self.workflows.clear_errors();
                 Ok(Value::Null)
             }
             "issues" => self.issues(number(data, "sprint")?),
@@ -137,8 +136,7 @@ impl Client {
                 let key = issue_key(data)?;
                 self.cached(format!("issue:{key}"), || self.detail(key))
             }
-            "transition_options" => self.workflows.options(data),
-            "prefetch_transitions" => self.workflows.prefetch(self, data),
+            "transition_options" => self.workflows.options(self, data),
             "today_work" => self.worklogs.today(self, worklogs::Day::current()?),
             "today_rollover" => Ok(json!(worklogs::Day::current()?.until())),
             "transition" | "points" | "worklog" => {
@@ -147,7 +145,7 @@ impl Client {
                     "transition" => {
                         let outcome = self.transition(key, data);
                         self.workflows.invalidate(key);
-                        if data["changelog"].is_string() {
+                        if outcome.is_ok() {
                             self.cache.remove(&format!("issue:{key}"));
                         }
                         outcome
@@ -161,6 +159,11 @@ impl Client {
                 Ok(saved)
             }
             "comment" => self.comment(issue_key(data)?, data),
+            "prepare_comment" => {
+                let body = self.comment_body(data, true)?;
+                let blocks = media::Media::new(&self.site, &[]).blocks(&body);
+                Ok(json!({"body": body, "blocks": blocks}))
+            }
             "changelog" => self.changelog(issue_key(data)?, data),
             "users" => self.people.load(self),
             "download" => self.download(data),
@@ -458,8 +461,8 @@ impl Client {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut images = media::Images::new(&self.site, attachments);
-        let description = images.blocks(&data["description"]);
+        let mut media = media::Media::new(&self.site, attachments);
+        let description = media.blocks(&data["description"]);
         let comments: Vec<_> = threads(comments)
             .into_iter()
             .map(|(comment, thread)| {
@@ -468,7 +471,7 @@ impl Client {
                     "id": comment["id"], "thread": thread, "reply": comment["id"] != thread,
                     "author": author["displayName"], "author_id": author["accountId"],
                     "created": comment["created"].as_str().and_then(timestamp).map(Timestamp::as_millisecond),
-                    "blocks": images.blocks(&comment["body"])
+                    "blocks": media.blocks(&comment["body"])
                 })
             })
             .collect();
@@ -480,13 +483,13 @@ impl Client {
             "url": format!("{}/browse/{key}", self.site),
             "description": description,
             "comments": comments,
-            "inline_media": images.plan(),
+            "inline_media": media.plan(),
             // Null when the board has no Changelog field. Formatted values lose
             // their formatting when edited as plain text.
             "changelog": fields.changelog.as_ref().map(|_| &changelog.0),
             "changelog_formatted": changelog.1,
             "attachments": attachments.iter().map(|a| json!({
-                "id": a["id"], "name": a["filename"], "size": a["size"]
+                "id": a["id"], "name": a["filename"], "size": a["size"], "image": media::is_image(a)
             })).collect::<Vec<_>>(),
             "fields": [
                 ["Fix versions", &display(&data["fixVersions"])],
@@ -718,12 +721,9 @@ impl Client {
             .ok_or_else(|| "Jira did not identify a Changelog field for this board.".into())
     }
 
-    /// Adds a comment. "@Name" becomes a mention for a person in `mentions`, such as
-    /// the author a reply answers, or for a uniquely named person from "users".
-    /// A reply names its thread's top-level comment.
-    fn comment(&self, key: &str, data: &Value) -> Result<Value> {
-        let text = string(data, "text")?.trim();
-        if text.is_empty() {
+    fn comment_body(&self, data: &Value, markdown: bool) -> Result<Value> {
+        let text = string(data, "text")?;
+        if text.trim().is_empty() {
             return Err("Enter a comment.".into());
         }
         let chosen: Vec<_> = data["mentions"]
@@ -737,7 +737,29 @@ impl Client {
                 })
             })
             .collect();
-        let body = people::document(text, &chosen, self.people.known());
+        let known = self.people.known();
+        Ok(if markdown {
+            comment::document(text, &chosen, known)
+        } else {
+            people::document(text.trim(), &chosen, known)
+        })
+    }
+
+    /// A reply names its thread's top-level comment.
+    fn comment(&self, key: &str, data: &Value) -> Result<Value> {
+        let body = match data.get("prepared_body") {
+            Some(body)
+                if body["type"] == "doc"
+                    && body["version"] == 1
+                    && body["content"]
+                        .as_array()
+                        .is_some_and(|content| !content.is_empty()) =>
+            {
+                body.clone()
+            }
+            Some(_) => return Err("The prepared comment is invalid.".into()),
+            None => self.comment_body(data, false)?,
+        };
         let thread = match data["thread"].as_str() {
             Some(id) => Some(id.parse::<u64>().map_err(|_| "Invalid comment thread.")?),
             None => None,
@@ -788,6 +810,25 @@ impl Client {
         )
     }
 
+    /// Fetches a preview for the browser. The browser owns this cache.
+    pub fn browser_preview(&self, id: &str) -> Result<Vec<u8>> {
+        self.image_bytes(id, true)
+    }
+
+    /// Fetches a bounded original image for an inline browser view.
+    pub fn browser_image(&self, id: &str) -> Result<Vec<u8>> {
+        self.image_bytes(id, false)
+    }
+
+    /// Streams an attachment to the browser under the current Jira credentials.
+    pub fn browser_attachment(&self, id: &str) -> Result<impl std::io::Read + Send> {
+        let response = self.attachment(id, false, false)?;
+        if !response.status().is_success() {
+            return Err(api_error(response));
+        }
+        Ok(response.into_body().into_reader())
+    }
+
     /// Returns an image preview as base64. Previews are cached on disk for a day,
     /// because an attachment's content never changes.
     fn preview(&self, data: &Value) -> Result<Value> {
@@ -795,9 +836,15 @@ impl Client {
         if let Some(bytes) = self.read_cached(id, download::CachedItem::Preview) {
             return Ok(json!(STANDARD.encode(bytes)));
         }
-        let limit = 6 * 1024 * 1024;
-        let mut response = self.attachment(id, true, false)?;
-        if !response.status().is_success() {
+        let bytes = self.image_bytes(id, true)?;
+        self.write_cached(id, download::CachedItem::Preview, &bytes);
+        Ok(json!(STANDARD.encode(bytes)))
+    }
+
+    fn image_bytes(&self, id: &str, preview: bool) -> Result<Vec<u8>> {
+        let limit = if preview { 6 } else { 16 } * 1024 * 1024;
+        let mut response = self.attachment(id, preview, false)?;
+        if preview && !response.status().is_success() {
             response = self.attachment(id, false, false)?;
         }
         if !response.status().is_success() {
@@ -810,14 +857,12 @@ impl Client {
         if content_type.is_some_and(|value| value.contains("svg") || value.contains("text/")) {
             return Err("This image format is available in Jira.".into());
         }
-        let bytes = response
+        response
             .body_mut()
             .with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|_| "Image preview exceeds the download limit or could not be read.")?;
-        self.write_cached(id, download::CachedItem::Preview, &bytes);
-        Ok(json!(STANDARD.encode(bytes)))
+            .map_err(|_| "Image exceeds the download limit or could not be read.".into())
     }
 }
 
@@ -1094,80 +1139,4 @@ fn is_uuid(s: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
-}
-
-/// # Safety
-/// Incoming pointers must refer to valid NUL-terminated UTF-8 strings.
-#[no_mangle]
-pub unsafe extern "C" fn jira_session_new(
-    settings: *const c_char,
-    error: *mut *mut c_char,
-) -> *mut Client {
-    let settings = unsafe { read_string(settings) };
-    match settings.and_then(Client::from_json) {
-        Ok(client) => Box::into_raw(Box::new(client)),
-        Err(message) => {
-            if !error.is_null() {
-                unsafe {
-                    *error = output_string(message);
-                }
-            }
-            std::ptr::null_mut()
-        }
-    }
-}
-
-/// # Safety
-/// Pass a live client and valid NUL-terminated UTF-8 strings. Free the result with jira_string_free.
-#[no_mangle]
-pub unsafe extern "C" fn jira_session_call(
-    client: *const Client,
-    command: *const c_char,
-    data: *const c_char,
-) -> *mut c_char {
-    let run = || {
-        let client = unsafe { client.as_ref() }.ok_or("Connect to Jira first.")?;
-        let command = unsafe { read_string(command) }?;
-        let data = unsafe { read_string(data) }?;
-        let data = serde_json::from_str(data).map_err(|_| "Invalid Jira request.")?;
-        client.call(command, &data)
-    };
-    let result = match run() {
-        Ok(value) => json!({"value": value}),
-        Err(error) => json!({"error": error}),
-    };
-    output_string(result.to_string())
-}
-
-/// # Safety
-/// Pass a client previously returned by jira_session_new exactly once, after all calls have finished.
-#[no_mangle]
-pub unsafe extern "C" fn jira_session_free(client: *mut Client) {
-    if !client.is_null() {
-        drop(unsafe { Box::from_raw(client) });
-    }
-}
-
-/// # Safety
-/// Pass an allocated result string from a JiraLight bridge function exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn jira_string_free(text: *mut c_char) {
-    if !text.is_null() {
-        drop(unsafe { CString::from_raw(text) });
-    }
-}
-
-unsafe fn read_string<'a>(input: *const c_char) -> Result<&'a str> {
-    if input.is_null() {
-        return Err("Missing Jira request.".into());
-    }
-    unsafe { CStr::from_ptr(input) }
-        .to_str()
-        .map_err(|_| "Invalid Jira request encoding.".into())
-}
-
-fn output_string(text: String) -> *mut c_char {
-    CString::new(text.replace('\0', "�"))
-        .expect("NULs removed")
-        .into_raw()
 }

@@ -4,15 +4,20 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use ureq::http::Uri;
 
-// The apps render blocks of these kinds:
+// The page renders blocks of these kinds:
 //   {"kind": "text", "text", "style", "runs"?}  style: paragraph, heading, code, quote, table_row
-//   {"kind": "image" | "pending_image", "id", "alt"}
+//   {"kind": "image", "id", "alt"}  an attached image
+//   {"kind": "pending_media", "id", "alt"}  a media ID that `resolve` maps to an attachment
 //   {"kind": "rule"}
-// A run is {"text", "href"?, "bold"?, "italic"?, "code"?, "strike"?}. Absent flags are false.
+// A run is {"text", "href"?, "attachment"?, "media"?, "bold"?, "italic"?, "code"?, "strike"?}.
+// "attachment" is the ID of an attached file, and "media" is a media ID still to resolve.
+// Absent flags are false.
 
 #[derive(Clone, Default, PartialEq)]
 struct RunStyle {
     href: Option<String>,
+    attachment: Option<String>,
+    media: Option<String>,
     bold: bool,
     italic: bool,
     code: bool,
@@ -28,8 +33,14 @@ impl Run {
     fn json(&self) -> Value {
         let style = &self.style;
         let mut run = json!({"text": self.text});
-        if let Some(href) = &style.href {
-            run["href"] = json!(href);
+        for (name, target) in [
+            ("href", &style.href),
+            ("attachment", &style.attachment),
+            ("media", &style.media),
+        ] {
+            if let Some(target) = target {
+                run[name] = json!(target);
+            }
         }
         for (flag, set) in [
             ("bold", style.bold),
@@ -45,7 +56,7 @@ impl Run {
     }
 }
 
-/// Maps the media IDs of inline images to attachment IDs. Jira only reveals an
+/// Maps the media IDs of embedded images and files to attachment IDs. Jira only reveals an
 /// attachment's media ID in the redirect of its download, so each unknown attachment
 /// costs one request. Known media IDs are cached on disk for a day.
 pub(crate) fn resolve(client: &Client, plan: &Value) -> Value {
@@ -110,25 +121,25 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-fn is_image(attachment: &Value) -> bool {
+pub(crate) fn is_image(attachment: &Value) -> bool {
     attachment["mimeType"]
         .as_str()
         .is_some_and(|kind| kind.starts_with("image/") && !kind.contains("svg"))
 }
 
-pub(crate) struct Images<'a> {
+pub(crate) struct Media<'a> {
     site: &'a str,
     attachments: Vec<&'a Value>,
     pending: BTreeSet<String>,
 }
 
-impl<'a> Images<'a> {
+impl<'a> Media<'a> {
     pub fn new(site: &'a str, attachments: &'a [Value]) -> Self {
         Self {
             site,
             attachments: attachments
                 .iter()
-                .filter(|a| is_image(a) && a["id"].as_str().is_some())
+                .filter(|a| a["id"].as_str().is_some())
                 .collect(),
             pending: BTreeSet::new(),
         }
@@ -138,7 +149,7 @@ impl<'a> Images<'a> {
         let mut writer = Writer {
             blocks: Vec::new(),
             runs: Vec::new(),
-            images: self,
+            media: self,
             style: "paragraph",
             list_depth: 0,
             table_row: None,
@@ -150,6 +161,18 @@ impl<'a> Images<'a> {
         }
         writer.flush();
         Value::Array(writer.blocks)
+    }
+
+    /// Finds an attachment by its ID, or by its name if no other attachment shares it.
+    fn find(&self, id: &str, name: Option<&str>) -> Option<&'a Value> {
+        let attachments = || self.attachments.iter().copied();
+        attachments()
+            .find(|a| a["id"].as_str() == Some(id) || a["mediaId"].as_str() == Some(id))
+            .or_else(|| {
+                let mut named = attachments().filter(|a| a["filename"].as_str() == name);
+                let first = named.next().filter(|_| name.is_some())?;
+                named.next().is_none().then_some(first)
+            })
     }
 
     pub fn plan(&self) -> Value {
@@ -169,7 +192,7 @@ impl<'a> Images<'a> {
 struct Writer<'a, 'b> {
     blocks: Vec<Value>,
     runs: Vec<Run>,
-    images: &'a mut Images<'b>,
+    media: &'a mut Media<'b>,
     style: &'static str,
     list_depth: usize,
     table_row: Option<Vec<Vec<Run>>>,
@@ -196,7 +219,7 @@ impl Writer<'_, '_> {
 
     fn flush(&mut self) {
         let mut runs = std::mem::take(&mut self.runs);
-        while let Some(last) = runs.last_mut() {
+        while let Some(last) = runs.last_mut().filter(|_| self.style != "code") {
             last.text
                 .truncate(last.text.trim_end_matches(['\n', '\r', ' ', '\t']).len());
             if !last.text.is_empty() {
@@ -234,7 +257,7 @@ impl Writer<'_, '_> {
                         Some("link") => {
                             style.href = mark["attrs"]["href"]
                                 .as_str()
-                                .and_then(|href| web_url(self.images.site, href))
+                                .and_then(|href| web_url(self.media.site, href))
                         }
                         Some("strong") => style.bold = true,
                         Some("em") => style.italic = true,
@@ -258,7 +281,7 @@ impl Writer<'_, '_> {
                     .unwrap_or("@User");
                 let href = attrs["id"]
                     .as_str()
-                    .and_then(|id| profile_url(self.images.site, id));
+                    .and_then(|id| profile_url(self.media.site, id));
                 self.push(
                     text,
                     RunStyle {
@@ -283,7 +306,7 @@ impl Writer<'_, '_> {
                     .or_else(|| attrs["data"]["url"].as_str())
                     .or_else(|| attrs["data"]["@id"].as_str())
                 {
-                    let href = web_url(self.images.site, url);
+                    let href = web_url(self.media.site, url);
                     let text = attrs["data"]["name"].as_str().unwrap_or(url);
                     self.push(
                         text,
@@ -314,11 +337,18 @@ impl Writer<'_, '_> {
                 self.style = previous;
             }
             Some("paragraph") => {
+                let before = self.blocks.len();
                 self.children(node, depth);
                 if self.table_row.is_some() {
                     self.plain(" ");
                 } else {
                     self.flush();
+                    if self.style == "paragraph"
+                        && self.list_depth == 0
+                        && self.blocks.len() > before
+                    {
+                        self.blocks.last_mut().unwrap()["paragraph_end"] = json!(true);
+                    }
                 }
             }
             Some("blockquote" | "panel") => {
@@ -388,7 +418,7 @@ impl Writer<'_, '_> {
                     row.push(runs);
                 }
             }
-            Some("media" | "mediaInline") => self.image(&node["attrs"]),
+            Some("media" | "mediaInline") => self.embed(node),
             _ => self.children(node, depth),
         }
     }
@@ -404,7 +434,7 @@ impl Writer<'_, '_> {
                 .unwrap_or(rest.len());
             let token = &rest[..end];
             let url = trim_url_end(token);
-            if let Some(href) = has_scheme.then(|| web_url(self.images.site, url)).flatten() {
+            if let Some(href) = has_scheme.then(|| web_url(self.media.site, url)).flatten() {
                 let mut linked = style.clone();
                 linked.href = Some(href);
                 self.push(url, linked);
@@ -418,38 +448,71 @@ impl Writer<'_, '_> {
         self.push(rest, style);
     }
 
-    fn image(&mut self, attrs: &Value) {
-        self.flush();
+    /// Adds an embedded image as a preview block and any other file as a link.
+    /// Jira places `mediaInline` nodes within a sentence, so those are always links.
+    fn embed(&mut self, node: &Value) {
+        let attrs = &node["attrs"];
+        let inline = node["type"] == "mediaInline";
         let id = attrs["id"].as_str().unwrap_or_default();
         let alt = attrs["alt"].as_str().filter(|alt| !alt.trim().is_empty());
-        let attachments = &self.images.attachments;
-        let target = attachments
-            .iter()
-            .find(|a| a["id"].as_str() == Some(id) || a["mediaId"].as_str() == Some(id))
-            .and_then(|a| a["id"].as_str())
-            .or_else(|| {
-                let alt = alt?;
-                let mut matching = attachments
-                    .iter()
-                    .filter(|a| a["filename"].as_str() == Some(alt));
-                let first = matching.next()?;
-                matching
-                    .next()
-                    .is_none()
-                    .then(|| first["id"].as_str())
-                    .flatten()
-            });
-        let (kind, id) = match target {
-            Some(id) => ("image", id),
-            None if is_uuid(id) && attachments.iter().any(|a| !a["mediaId"].is_string()) => {
-                self.images.pending.insert(id.to_owned());
-                ("pending_image", id)
+        if let Some(url) = attrs["url"].as_str().filter(|_| id.is_empty()) {
+            let style = RunStyle {
+                href: web_url(self.media.site, url),
+                ..Default::default()
+            };
+            return self.file(alt.unwrap_or(url), style, inline);
+        }
+        match self.media.find(id, alt) {
+            Some(attachment) => {
+                let id = attachment["id"].as_str().unwrap_or_default();
+                let name = attachment["filename"].as_str().or(alt);
+                let name = name.unwrap_or("Attachment");
+                if is_image(attachment) && !inline {
+                    self.block(json!({"kind": "image", "id": id, "alt": name}));
+                } else {
+                    let style = RunStyle {
+                        attachment: Some(id.to_owned()),
+                        ..Default::default()
+                    };
+                    self.file(name, style, inline);
+                }
             }
-            None => return,
-        };
-        let alt = alt.unwrap_or("Embedded media");
-        self.blocks
-            .push(json!({"kind": kind, "id": id, "alt": alt}));
+            None => {
+                if is_uuid(id) {
+                    self.media.pending.insert(id.to_owned());
+                }
+                let name = alt.unwrap_or("Attachment");
+                if inline {
+                    let style = RunStyle {
+                        media: Some(id.to_owned()),
+                        ..Default::default()
+                    };
+                    self.file(name, style, inline);
+                } else {
+                    self.block(json!({"kind": "pending_media", "id": id, "alt": name}));
+                }
+            }
+        }
+    }
+
+    /// Adds a file link. Outside a sentence, a list item, or a table cell it gets its own line.
+    fn file(&mut self, name: &str, style: RunStyle, inline: bool) {
+        let own_line = !inline && self.table_row.is_none();
+        if own_line && self.list_depth == 0 {
+            self.flush();
+        }
+        self.push(name, style);
+        if own_line {
+            self.flush();
+        }
+    }
+
+    fn block(&mut self, block: Value) {
+        // Text collected in a table row stays in its cell.
+        if self.table_row.is_none() {
+            self.flush();
+        }
+        self.blocks.push(block);
     }
 }
 

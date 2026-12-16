@@ -95,6 +95,22 @@ fn fetch(client: &Client) -> Result<Vec<Person>> {
 /// Builds a Jira document with one paragraph per line. "@Name" becomes a mention
 /// when it names one of `chosen` or exactly one known person.
 pub(crate) fn document(text: &str, chosen: &[Person], known: &[Person]) -> Value {
+    let candidates = candidates(chosen, known);
+    let paragraphs: Vec<_> = text
+        .lines()
+        .map(|line| {
+            let content = inline(line, &candidates);
+            if content.is_empty() {
+                json!({"type": "paragraph"})
+            } else {
+                json!({"type": "paragraph", "content": content})
+            }
+        })
+        .collect();
+    json!({"type": "doc", "version": 1, "content": paragraphs})
+}
+
+pub(crate) fn candidates<'a>(chosen: &'a [Person], known: &'a [Person]) -> Vec<&'a Person> {
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for person in known {
         *uses.entry(&person.name).or_default() += 1;
@@ -111,14 +127,10 @@ pub(crate) fn document(text: &str, chosen: &[Person], known: &[Person]) -> Value
         .collect();
     // Prefer the longest name, so "@Alex Smith" is not read as "@Alex".
     candidates.sort_by_key(|person| std::cmp::Reverse(person.name.len()));
-    let paragraphs: Vec<_> = text
-        .lines()
-        .map(|line| paragraph(line, &candidates))
-        .collect();
-    json!({"type": "doc", "version": 1, "content": paragraphs})
+    candidates
 }
 
-fn paragraph(line: &str, candidates: &[&Person]) -> Value {
+pub(crate) fn inline(line: &str, candidates: &[&Person]) -> Vec<Value> {
     let mut content = Vec::new();
     let mut plain = String::new();
     let mut rest = line;
@@ -156,9 +168,5 @@ fn paragraph(line: &str, candidates: &[&Person]) -> Value {
     if !plain.is_empty() {
         content.push(json!({"type": "text", "text": plain}));
     }
-    if content.is_empty() {
-        json!({"type": "paragraph"})
-    } else {
-        json!({"type": "paragraph", "content": content})
-    }
+    content
 }

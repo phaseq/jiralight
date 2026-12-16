@@ -7,7 +7,7 @@
 use std::{env, fs, path::PathBuf};
 
 const ICON: &str = "icon/JiraLight.ico";
-/// Resource ID of the icon group. `app.rs` loads it with the same ID.
+/// Resource ID of the icon group.
 const GROUP_ID: u16 = 1;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;

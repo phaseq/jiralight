@@ -1,6 +1,6 @@
 # 0009. Prefetch the sprint's details and keep image previews on disk
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-01
 - **Supersedes in part:** [0004](0004-caching.md) for image previews and cache size. Extends [0005](0005-background-loading.md).
 

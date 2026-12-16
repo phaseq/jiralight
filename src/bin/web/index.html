@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JiraLight</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <strong class="brand">JiraLight</strong>
+    <div class="top-actions">
+      <span id="today" aria-live="polite"></span>
+      <button id="refresh" type="button" disabled>Refresh</button>
+      <button id="settings-button" type="button" disabled>Settings</button>
+    </div>
+  </header>
+  <main>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <section id="workspace" aria-label="Sprint workspace" hidden>
+      <section class="board" aria-labelledby="board-title">
+        <h1 id="board-title">Sprint issues</h1>
+        <div class="filters">
+          <label>Sprint <select id="sprint"></select></label>
+          <label>Assignee <select id="assignee"></select></label>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Issue</th><th scope="col">Summary</th><th scope="col">State</th><th scope="col">Assignee</th><th scope="col">Points</th><th scope="col"><span class="visually-hidden">Log work</span></th></tr></thead>
+            <tbody id="issues"></tbody>
+          </table>
+        </div>
+      </section>
+      <article id="issue" class="issue" aria-label="Issue details" tabindex="-1">
+        <p class="muted">Select an issue to see its details.</p>
+      </article>
+    </section>
+  </main>
+  <dialog id="settings">
+    <form id="settings-form">
+      <header class="form-header"><h2>Connect to Jira</h2><button type="button" id="settings-close">Close</button></header>
+      <label>Jira site <input required name="site" type="url" placeholder="https://team.atlassian.net"></label>
+      <label>Atlassian email <input required name="email" type="email" autocomplete="username"></label>
+      <label>API token <input name="token" type="password" autocomplete="off"></label>
+      <label>Board ID <input required name="board" inputmode="numeric" pattern="[0-9]+"></label>
+      <label>Cloud ID <input name="cloud_id" aria-describedby="cloud-hint"></label>
+      <small id="cloud-hint">Only needed for scoped API tokens.</small>
+      <p class="error" id="settings-error" role="alert"></p>
+      <button class="primary" type="submit">Save connection</button>
+    </form>
+  </dialog>
+</body>
+</html>
