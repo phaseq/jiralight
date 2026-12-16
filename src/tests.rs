@@ -30,6 +30,7 @@ fn mock_client() -> Client {
         board: 42,
         cloud_id: String::new(),
         token: "fake-fixture-token".into(),
+        rovo_token: "fake-rovo-token".into(),
     })
     .unwrap();
     let test = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1213,4 +1214,185 @@ fn opened_images_keep_their_previews_and_media_ids_on_disk() {
         later.call("preview", &json!({"id": "19"})).unwrap(),
         "ZmlndXJl"
     );
+}
+
+#[test]
+fn search_opens_typed_issues_and_falls_back_to_text() {
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields {
+        points: Some("customfield_8".into()),
+        ..Fields::default()
+    });
+    let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    client.fixture = Some(Box::new(move |method, path, query, payload| {
+        seen.lock().unwrap().push(format!("{method} {path}"));
+        Ok(match path {
+            "/rest/agile/1.0/board/42" => {
+                reply(200, json!({"id": 42, "location": {"projectKey": "EX"}}))
+            }
+            "/rest/api/3/issue/EX-12" => {
+                assert_eq!(
+                    pairs(query)["fields"],
+                    "summary,status,assignee,priority,customfield_8"
+                );
+                reply(
+                    200,
+                    json!({"id": "1012", "key": "EX-12", "fields": {"summary": "Found", "customfield_8": 2}}),
+                )
+            }
+            "/rest/api/3/issue/UTF-8" => {
+                reply(404, json!({"errorMessages": ["Issue does not exist"]}))
+            }
+            "/rest/api/3/issue/EX-13" => reply(429, Value::Null),
+            "/rest/api/3/search/jql" => {
+                let payload = payload.unwrap();
+                assert_eq!(
+                    payload["jql"],
+                    r#"text ~ "\"UTF-8\"" ORDER BY updated DESC"#
+                );
+                assert_eq!(payload["reconcileIssues"], json!([1012]));
+                reply(
+                    200,
+                    json!({"issues": [{"id": "1014", "key": "OTHER-3", "fields": {"summary": "Encoding"}}],
+                           "nextPageToken": "more"}),
+                )
+            }
+            other => panic!("unexpected path {other}"),
+        })
+    }));
+    let search = |text: &str| client.call("search", &json!({"text": text, "edited": ["1012"]}));
+    for text in [
+        "12",
+        " ex-12 ",
+        "https://example.atlassian.net/browse/EX-12?focusedCommentId=1",
+        "12",
+    ] {
+        let found = search(text).unwrap();
+        assert_eq!(found["exact"], true);
+        assert_eq!(found["issues"][0]["key"], "EX-12");
+        assert_eq!(found["issues"][0]["points"], 2);
+    }
+    // The board's project is looked up once.
+    let boards = |calls: &Vec<String>| calls.iter().filter(|call| call.contains("board")).count();
+    assert_eq!(boards(&calls.lock().unwrap()), 1);
+
+    let found = search("UTF-8").unwrap();
+    assert_eq!(found["exact"], false);
+    assert_eq!(found["more"], true);
+    assert_eq!(found["issues"][0]["key"], "OTHER-3");
+    // Only a missing issue turns into a text search.
+    assert!(search("EX-13").unwrap_err().contains("429"));
+    assert!(search("  ").is_err());
+}
+
+#[test]
+fn rovo_finds_issues_by_meaning_and_jira_supplies_the_rows() {
+    const CLOUD: &str = "1b9626e4-32a8-47b6-a662-4f4b15401f17";
+    let mut client = mock_client();
+    *client.fields.lock().unwrap() = Some(Fields::default());
+    let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    client.fixture = Some(Box::new(move |_, path, query, payload| {
+        let payload = payload.unwrap_or_default();
+        let method = payload["method"].as_str().unwrap_or(path).to_owned();
+        seen.lock().unwrap().push(method.clone());
+        let result = |data: Value| {
+            reply(
+                200,
+                json!({"jsonrpc": "2.0", "id": payload["id"], "result": data}),
+            )
+        };
+        if path == "/rovo" && method != "initialize" {
+            assert_eq!(pairs(query)["session"], "s1");
+        }
+        Ok(match method.as_str() {
+            "/_edge/tenant_info" => reply(200, json!({"cloudId": CLOUD})),
+            "initialize" => {
+                let mut response = result(json!({"capabilities": {}}));
+                let session = "s1".parse().unwrap();
+                response.headers_mut().insert("mcp-session-id", session);
+                response
+            }
+            "notifications/initialized" => reply(202, Value::Null),
+            "tools/list" => result(json!({"tools": [{"name": "search", "inputSchema": {
+                "properties": {"query": {}, "cloudId": {}}, "required": ["query", "cloudId"]}}]})),
+            "tools/call" => {
+                assert_eq!(
+                    payload["params"],
+                    json!({"name": "search",
+                    "arguments": {"query": "tool hits the part", "cloudId": CLOUD}})
+                );
+                let found = json!({"results": [
+                    {"id": format!("ari:cloud:jira:{CLOUD}:issue/1012"), "title": "Collision"},
+                    {"url": "https://example.atlassian.net/wiki/spaces/A/pages/1"},
+                    // An issue on another site can have the ID of an unrelated local issue.
+                    {"id": "ari:cloud:jira:00000000-0000-0000-0000-000000000000:issue/55"},
+                    {"url": "https://example.atlassian.net/browse/EX-3?x=1"},
+                    {"url": "https://example.atlassian.net/browse/EX-12"}
+                ]});
+                let answer = json!({"jsonrpc": "2.0", "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": found.to_string()}]}});
+                let stream = format!(
+                    "event: message\ndata: {{\"method\":\"progress\"}}\n\ndata: {answer}\n\n"
+                );
+                Response::builder()
+                    .header("Content-Type", "text/event-stream; charset=utf-8")
+                    .body(Body::builder().data(stream.into_bytes()))
+                    .unwrap()
+            }
+            "/rest/api/3/issue/bulkfetch" => {
+                assert_eq!(payload["issueIdsOrKeys"], json!(["1012", "EX-3", "EX-12"]));
+                reply(
+                    200,
+                    json!({"issues": [
+                        {"id": "1003", "key": "EX-3", "fields": {"summary": "Third"}},
+                        {"id": "1012", "key": "EX-12", "fields": {"summary": "Twelfth"}}
+                    ]}),
+                )
+            }
+            other => panic!("unexpected request {other}"),
+        })
+    }));
+    let found = client
+        .call("rovo_search", &json!({"text": "tool hits the part"}))
+        .unwrap();
+    let keys: Vec<_> = found["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["key"])
+        .collect();
+    assert_eq!(keys, ["EX-12", "EX-3"]);
+    // A paid search runs exactly once.
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|call| *call == "tools/call").count(), 1);
+}
+
+#[test]
+fn rovo_explains_setup_problems_and_unknown_inputs() {
+    let mut client = mock_client();
+    client
+        .cloud
+        .set("1b9626e4-32a8-47b6-a662-4f4b15401f17".into())
+        .unwrap();
+    client.fixture = Some(Box::new(|_, _, _, _| Ok(reply(401, Value::Null))));
+    let ask = |client: &Client| {
+        client
+            .call("rovo_search", &json!({"text": "x"}))
+            .unwrap_err()
+    };
+    assert!(ask(&client).contains("admin"));
+    client.fixture = Some(Box::new(|_, _, _, payload| {
+        let payload = payload.unwrap();
+        assert_ne!(payload["method"], "tools/call");
+        Ok(reply(
+            200,
+            json!({"id": payload["id"], "result": {"tools": [
+            {"name": "search", "inputSchema": {"required": ["query", "space"]}}]}}),
+        ))
+    }));
+    assert!(ask(&client).contains("\"space\""));
+    client.rovo = None;
+    assert!(ask(&client).contains("Settings"));
 }

@@ -4,10 +4,17 @@ const byId = id => document.getElementById(id);
 const issuePane = byId("issue");
 const drafts = new Map();
 let csrf, settings, scope;
+const BACKLOG = "backlog";
 let sprints = [], issues = [], people = [], detail, selected, editingPoints;
 let allowPoints = false;
 let boardVersion = 0, detailVersion = 0, connectionVersion = 0, rollover;
 let composer, activeRowForm, stateRequest = 0, loadingStates = false;
+// The text whose matches the table shows, or empty while it shows the sprint.
+let query = "", searchRequest = 0;
+// Issues that Rovo found, or null. Reloading them by key avoids paying for another search.
+let rovoKeys = null, rovo = false;
+// Issues edited since the search. Jira's search index lags behind edits.
+const editedIds = new Set();
 // Available states by issue key, valid while the issue keeps its status.
 const states = new Map();
 // Attachment IDs by media ID. Jira embeds files by media ID.
@@ -87,7 +94,8 @@ function setOptions(select, entries, value) {
 function settingsDialog() {
   const form = byId("settings-form");
   for (const [field, value] of Object.entries(settings)) form.elements[field].value = value;
-  form.elements.token.value = "";
+  form.elements.token.value = form.elements.rovo_token.value = "";
+  form.elements.rovo_token.placeholder = rovo ? "Saved" : "";
   byId("settings-error").textContent = "";
   byId("settings").showModal();
 }
@@ -97,7 +105,7 @@ async function boot() {
   const launch = location.hash.slice(1);
   if (launch) history.replaceState(null, "", "/");
   const session = await api("session", { launch });
-  ({ csrf, settings, scope } = session);
+  ({ csrf, settings, scope, rovo } = session);
   byId("settings-button").disabled = false;
   if (session.connected) await loadBoard();
   else settingsDialog();
@@ -106,18 +114,20 @@ async function boot() {
 async function loadBoard() {
   const generation = ++connectionVersion;
   byId("workspace").hidden = false;
+  byId("search").hidden = false;
+  byId("ask-rovo").hidden = !rovo;
   byId("refresh").disabled = false;
   const saved = preferences();
   notice("Loading sprints…");
   const result = await api("sprints", { selected: Number(saved.sprint) || null });
   if (connectionVersion !== generation) return;
   sprints = result;
-  setOptions(byId("sprint"), sprints.map(sprint => [sprint.id, sprint.name]), saved.sprint);
+  setOptions(byId("sprint"), [...sprints.map(sprint => [sprint.id, sprint.name]), [BACKLOG, "Backlog"]], saved.sprint);
   void refreshToday();
   void api("users").then(result => {
     if (connectionVersion === generation) people = result;
   }).catch(() => {});
-  await loadIssues(saved.assignee);
+  await loadIssues(query ? undefined : saved.assignee);
 }
 
 async function refreshToday() {
@@ -135,28 +145,81 @@ async function refreshToday() {
 
 async function loadIssues(assignee = byId("assignee").value, background = true) {
   const version = ++boardVersion;
-  const sprint = Number(byId("sprint").value);
-  if (!sprint) {
-    issues = [];
-    allowPoints = false;
-    renderTable();
-    notice("No sprints available.");
-    return;
-  }
+  const backlog = byId("sprint").value === BACKLOG;
+  const sprint = backlog ? 0 : Number(byId("sprint").value);
   if (background) notice("Loading issues…");
-  const result = await api("issues", { sprint });
+  const result = rovoKeys ? await api("issues_by_key", { keys: rovoKeys }) :
+    query ? await api("search", { text: query, edited: [...editedIds] }) : await api("issues", { sprint, backlog });
   if (boardVersion !== version) return;
+  showIssues(result, assignee);
+  if (background) notice();
+  if (query) return;
+  savePreferences();
+  if (background) {
+    void api("prefetch_details", { sprint, backlog, keys: issues.map(issue => issue.key) }).catch(() => {});
+  }
+  void prefetchStates();
+}
+
+function showIssues(result, assignee) {
+  if (!query) byId("board-title").textContent = byId("sprint").value === BACKLOG ? "Backlog issues" : "Sprint issues";
   issues = result.issues;
   allowPoints = result.can_edit_points;
   const names = new Map(issues.map(issue => [issue.assignee_id || "-", issue.assignee || "Unassigned"]));
   setOptions(byId("assignee"), [["", "All assignees"], ...[...names].sort((a, b) => a[1].localeCompare(b[1]))], assignee);
-  savePreferences();
   renderTable();
-  if (background) {
-    notice();
-    void api("prefetch_details", { sprint, keys: issues.map(issue => issue.key) }).catch(() => {});
+}
+
+function setQuery(text, keys = null) {
+  query = text;
+  rovoKeys = keys;
+  searchRequest++;
+  editedIds.clear();
+  byId("board-title").textContent = rovoKeys ? "Rovo results" : query ? "Search results" : byId("sprint").value === BACKLOG ? "Backlog issues" : "Sprint issues";
+  byId("sprint-filter").hidden = !!query;
+  byId("search-close").hidden = !query;
+  if (!query) byId("search-text").value = "";
+}
+
+// Shows matches in place of the sprint. A failed search leaves the table as it was.
+async function runSearch(askRovo = false) {
+  const text = byId("search-text").value.trim();
+  if (!text) {
+    if (askRovo) notice("Describe what you are looking for, then select Ask Rovo.");
+    else if (query) await closeSearch();
+    return;
   }
-  void prefetchStates();
+  const request = ++searchRequest;
+  notice(askRovo ? "Asking Rovo…" : "Searching…");
+  if (askRovo) byId("ask-rovo").disabled = true;
+  let result;
+  try {
+    result = await api(askRovo ? "rovo_search" : "search", { text });
+  } catch (error) {
+    if (request === searchRequest) throw error;
+    return;
+  } finally {
+    if (askRovo) byId("ask-rovo").disabled = false;
+  }
+  if (request !== searchRequest) return;
+  boardVersion++;
+  setQuery(text, askRovo ? result.issues.map(issue => issue.key) : null);
+  showIssues(result, "");
+  const count = issues.length;
+  if (askRovo) {
+    notice(count ? "Rovo found " + count + (count === 1 ? " issue." : " issues.") : "Rovo returned no Jira issues.");
+    return;
+  }
+  notice(result.exact ? "" : result.more ?
+    "Showing the " + count + " most recently updated matches. Add words to narrow the search." :
+    count === 1 ? "1 match." : count + " matches.");
+  if (result.exact) await selectIssue(issues[0]);
+}
+
+async function closeSearch() {
+  setQuery("");
+  byId("issues").replaceChildren();
+  await loadIssues(preferences().assignee);
 }
 
 function knownStates(issue) {
@@ -179,7 +242,7 @@ async function loadStates(batch) {
 }
 
 // Loads the states of all listed issues ahead of use, four at a time. The selected issue
-// and the visible rows go first.
+// and the visible rows go first. Search results load theirs on use.
 async function prefetchStates() {
   if (loadingStates) return;
   loadingStates = true;
@@ -187,7 +250,7 @@ async function prefetchStates() {
   const attempt = issue => connectionVersion + "/" + issue.key + "/" + issue.status_id;
   const rank = issue => issue.key === selected ? 0 : isVisible(issue) ? 1 : 2;
   try {
-    for (;;) {
+    while (!query) {
       const batch = issues.filter(issue => !knownStates(issue) && !tried.has(attempt(issue)))
         .sort((a, b) => rank(a) - rank(b)).slice(0, 4);
       if (!batch.length) break;
@@ -234,7 +297,7 @@ function renderTable() {
     return row;
   });
   if (!rows.length) {
-    const placeholder = element("td", "No issues match this sprint and assignee.", "muted");
+    const placeholder = element("td", query ? "No issues match this search." : "No issues match this sprint and assignee.", "muted");
     placeholder.colSpan = 6;
     const row = element("tr");
     row.append(placeholder);
@@ -278,6 +341,7 @@ function editPoints(issue, row, value) {
       void api("points", { key: issue.key, value: input.value }).then(async () => {
         cancel(true);
         notice("Points saved.");
+        editedIds.add(issue.id);
         await loadIssues(byId("assignee").value, false);
       }).catch(error => {
         input.readOnly = false;
@@ -422,6 +486,7 @@ async function editState(issue) {
     }
     states.delete(issue.key);
     notice("Issue moved.");
+    editedIds.add(issue.id);
     // The board has the new status, and the details have the new fields.
     const [board] = await Promise.allSettled([loadIssues(byId("assignee").value, false),
       selected === issue.key ? selectIssue(issue, true, true) : Promise.resolve()]);
@@ -764,11 +829,12 @@ byId("settings-form").addEventListener("submit", async event => {
   submit.disabled = true;
   try {
     const config = await api("settings", Object.fromEntries(new FormData(form)));
-    form.elements.token.value = "";
-    ({ settings, scope } = config);
+    form.elements.token.value = form.elements.rovo_token.value = "";
+    ({ settings, scope, rovo } = config);
     byId("settings").close();
     boardVersion++;
     detailVersion++;
+    setQuery("");
     people = [];
     drafts.clear();
     states.clear();
@@ -791,13 +857,31 @@ byId("sprint").addEventListener("change", act(async () => {
   byId("issues").replaceChildren();
   await loadIssues();
 }));
-byId("assignee").addEventListener("change", () => { savePreferences(); renderTable(); });
+byId("assignee").addEventListener("change", () => {
+  if (!query) savePreferences();
+  renderTable();
+});
+byId("search").addEventListener("submit", event => {
+  event.preventDefault();
+  void act(runSearch)();
+});
+// A popover is drawn above the page, so it is placed under its button by hand.
+byId("search-help").addEventListener("beforetoggle", event => {
+  if (event.newState !== "open") return;
+  const box = byId("search-help-button").getBoundingClientRect();
+  const help = byId("search-help");
+  help.style.top = box.bottom + 8 + "px";
+  help.style.left = Math.max(8, Math.min(box.left, window.innerWidth - 336)) + "px";
+});
+byId("ask-rovo").addEventListener("click", act(() => runSearch(true)));
+byId("search-close").addEventListener("click", act(closeSearch));
 byId("refresh").addEventListener("click", act(async () => {
   await api("clear_cache");
   await loadBoard();
   if (selected) {
-    const issue = issues.find(issue => issue.key === selected);
-    if (issue) await selectIssue(issue, true, true);
+    // An issue opened from a search can be outside the sprint.
+    const issue = issues.find(issue => issue.key === selected) || { key: selected };
+    await selectIssue(issue, true, true);
   }
 }));
 

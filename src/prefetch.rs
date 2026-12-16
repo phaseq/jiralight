@@ -16,7 +16,12 @@ impl Client {
     /// those issues. The work stops early when the cache is cleared.
     pub(crate) fn prefetch_details(&self, data: &Value) -> Result<Value> {
         let generation = self.cache.generation();
-        let sprint = crate::number(data, "sprint")?;
+        // The backlog has no sprint to search; its issues are found by key.
+        let sprint = if data["backlog"] == true {
+            None
+        } else {
+            Some(crate::number(data, "sprint")?)
+        };
         let only: Option<Vec<&str>> = data["keys"].as_array().map(|keys| {
             keys.iter()
                 .filter_map(Value::as_str)
@@ -33,8 +38,13 @@ impl Client {
             return Ok(json!({"details": 0}));
         }
         let fields = self.field_map()?;
+        let jql = match (sprint, &only) {
+            (Some(sprint), _) => format!("sprint = {sprint}"),
+            (None, Some(keys)) if !keys.is_empty() => format!("key in ({})", keys.join(",")),
+            _ => return Ok(json!({"details": 0})),
+        };
         let issues: Vec<Value> = self
-            .sprint_issues(sprint, &fields)?
+            .sprint_issues(&jql, &fields)?
             .into_iter()
             .filter(|issue| {
                 let key = issue["key"].as_str().unwrap_or_default();
@@ -108,11 +118,10 @@ impl Client {
     }
 
     /// Returns the sprint's issues with the fields the details need and their comments.
-    fn sprint_issues(&self, sprint: u64, fields: &Fields) -> Result<Vec<Value>> {
+    fn sprint_issues(&self, jql: &str, fields: &Fields) -> Result<Vec<Value>> {
         let mut columns = detail_columns(fields);
         columns.push("comment");
-        let mut body =
-            json!({"jql": format!("sprint = {sprint}"), "fields": columns, "maxResults": 100});
+        let mut body = json!({"jql": jql, "fields": columns, "maxResults": 100});
         let mut issues = Vec::new();
         for _ in 0..50 {
             let page = self.json("POST", "rest/api/3/search/jql", &[], Some(body.clone()))?;

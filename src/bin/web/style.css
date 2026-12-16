@@ -21,6 +21,8 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .topbar { background: var(--surface); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; padding: 14px clamp(16px, 3vw, 42px); gap: 12px; }
 .brand { font-size: 1.27rem; letter-spacing: -.035em; }
+#search { display: flex; flex: 0 1 560px; gap: 8px; }
+#search input { flex: 1; min-width: 0; padding: 5px 9px; }
 .top-actions, .filters, .button-row, .form-header { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .top-actions span { color: var(--muted); margin-right: 8px; }
 main { padding: 0 clamp(16px, 3vw, 42px) 25px; }
@@ -97,6 +99,12 @@ pre { white-space: pre-wrap; background: var(--soft); border-radius: 6px; paddin
   .table-wrap { min-height: 0; }
 }
 @media (max-width: 1020px) {
+  .topbar { flex-wrap: wrap; }
   #workspace { grid-template-columns: 1fr; }
   .table-wrap { max-height: 53vh; }
 }
+
+#search-help-button { flex: none; width: 28px; height: 28px; padding: 0; align-self: center; border-radius: 50%; color: var(--accent); border-color: var(--accent); background: transparent; font-weight: 700; font-size: 14px; line-height: 1; }
+#search-help { margin: 0; padding: 4px 14px; max-width: 320px; font-size: 13px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, .18); }
+#search-help p { margin: 8px 0; }
+#search-help code { background: var(--soft); padding: 1px 4px; border-radius: 4px; }

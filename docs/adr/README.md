@@ -16,6 +16,7 @@ An architecture decision record (ADR) is a short document about one significant 
 | [0008](0008-changelog-field.md)              | Offer the Changelog wherever a transition shows it                    | Accepted |
 | [0009](0009-prefetch-sprint-details.md)      | Prefetch the sprint's details and keep image previews on disk         | Accepted |
 | [0010](0010-local-browser-interface.md)     | Serve JiraLight as a local browser application | Proposed |
+| [0011](0011-search-and-open-issues.md)       | Search with Jira's text index and keep Rovo a separate, explicit action | Proposed |
 
 ## When to write an ADR
 

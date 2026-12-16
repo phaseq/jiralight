@@ -11,6 +11,16 @@
 <body>
   <header class="topbar">
     <strong class="brand">JiraLight</strong>
+    <form id="search" role="search" hidden>
+      <input id="search-text" type="search" maxlength="250" aria-label="Issue number or text to search for" placeholder="Issue number or text" title="Enter an issue number or key to open it, or words to find in all issues. Put quotation marks around an exact phrase. Add project:KEY, such as project:CUT, to search only that project.">
+      <button type="submit">Search</button>
+      <button id="search-help-button" type="button" popovertarget="search-help" aria-label="Search syntax" title="Search syntax">?</button>
+      <div id="search-help" popover>
+        <p><b>12</b> or <b>CUT-12</b> opens an issue.<br><b>"exact phrase"</b> matches as written.<br><b>project:KEY</b> limits to a project.</p>
+        <p>Example: <code>project:CUT "tool path" gouge</code></p>
+      </div>
+      <button id="ask-rovo" type="button" title="Describe what you are looking for in your own words. Each use can cost up to 10 Rovo credits." hidden>Ask Rovo</button>
+    </form>
     <div class="top-actions">
       <span id="today" aria-live="polite"></span>
       <button id="refresh" type="button" disabled>Refresh</button>
@@ -23,7 +33,8 @@
       <section class="board" aria-labelledby="board-title">
         <h1 id="board-title">Sprint issues</h1>
         <div class="filters">
-          <label>Sprint <select id="sprint"></select></label>
+          <button id="search-close" type="button" hidden>Back to sprint</button>
+          <label id="sprint-filter">Sprint <select id="sprint"></select></label>
           <label>Assignee <select id="assignee"></select></label>
         </div>
         <div class="table-wrap">
@@ -47,6 +58,8 @@
       <label>Board ID <input required name="board" inputmode="numeric" pattern="[0-9]+"></label>
       <label>Cloud ID <input name="cloud_id" aria-describedby="cloud-hint"></label>
       <small id="cloud-hint">Only needed for scoped API tokens.</small>
+      <label>Rovo API token (optional) <input name="rovo_token" type="password" autocomplete="off" aria-describedby="rovo-hint"></label>
+      <small id="rovo-hint">Adds <strong>Ask Rovo</strong> to the search. <a href="https://id.atlassian.com/manage-profile/security/api-tokens?autofillToken&amp;appId=mcp-v2" target="_blank" rel="noopener noreferrer">Create a token</a> for the Atlassian MCP server with only the scope search:rovo:agent-interface. An organization admin must allow API tokens there.</small>
       <p class="error" id="settings-error" role="alert"></p>
       <button class="primary" type="submit">Save connection</button>
     </form>

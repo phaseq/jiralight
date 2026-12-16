@@ -26,6 +26,8 @@ struct State {
 struct Connection {
     settings: Settings,
     client: Option<Arc<Client>>,
+    /// Whether Rovo search is set up.
+    rovo: bool,
 }
 
 struct Prepared {
@@ -40,13 +42,22 @@ pub fn run() -> Result<()> {
     let settings = Settings::load();
     let client = settings
         .token()
-        .and_then(|token| settings.client(&token).ok())
+        .and_then(|token| {
+            settings
+                .client(&token, settings.rovo_token().as_deref())
+                .ok()
+        })
         .map(Arc::new);
+    let rovo = settings.rovo_token().is_some();
     let state = State {
         launch: secret()?,
         cookie: secret()?,
         csrf: secret()?,
-        connection: Mutex::new(Connection { settings, client }),
+        connection: Mutex::new(Connection {
+            settings,
+            client,
+            rovo,
+        }),
         prepared: Mutex::new(VecDeque::new()),
     };
     println!("{ORIGIN}/#{}", state.launch);
@@ -163,7 +174,8 @@ impl State {
         json_reply(
             200,
             &json!({"csrf": self.csrf, "settings": connection.settings.public(),
-            "scope": connection.settings.scope(), "connected": connection.client.is_some()}),
+            "scope": connection.settings.scope(), "connected": connection.client.is_some(),
+            "rovo": connection.rovo}),
         )
         .with_header(header(
             "Set-Cookie",
@@ -187,20 +199,28 @@ impl State {
         if command == "settings" {
             let settings = Settings::from_json(data);
             let mut connection = self.connection.lock().unwrap();
-            let token = match data["token"]
-                .as_str()
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-            {
-                Some(token) => token.to_owned(),
-                None => settings.token().ok_or("Enter your Jira API token.")?,
+            // An empty token field keeps the saved token.
+            let typed = |field: &str| {
+                let token = data[field].as_str().map(str::trim);
+                token.filter(|token| !token.is_empty()).map(str::to_owned)
             };
-            let client = settings.client(&token)?;
+            let token = typed("token")
+                .or_else(|| settings.token())
+                .ok_or("Enter your Jira API token.")?;
+            let new_rovo = typed("rovo_token");
+            let rovo = new_rovo.clone().or_else(|| settings.rovo_token());
+            let client = settings.client(&token, rovo.as_deref())?;
             settings.save(&token)?;
-            let result = json!({"settings": settings.public(), "scope": settings.scope()});
+            if let Some(token) = new_rovo {
+                settings.save_rovo(&token)?;
+            }
+            let rovo = rovo.is_some();
+            let result =
+                json!({"settings": settings.public(), "scope": settings.scope(), "rovo": rovo});
             *connection = Connection {
                 settings,
                 client: Some(Arc::new(client)),
+                rovo,
             };
             self.prepared.lock().unwrap().clear();
             return Ok(result);
@@ -208,11 +228,10 @@ impl State {
 
         let (client, _) = self.client()?;
         match command {
-            "sprints" | "issues" | "cached_detail" | "detail" | "clear_cache"
-            | "prefetch_details" | "resolve_media" | "today_work" | "today_rollover" | "users"
-            | "points" | "transition_options" | "transition" | "changelog" => {
-                client.call(command, data)
-            }
+            "sprints" | "issues" | "search" | "rovo_search" | "issues_by_key" | "cached_detail"
+            | "detail" | "clear_cache" | "prefetch_details" | "resolve_media" | "today_work"
+            | "today_rollover" | "users" | "points" | "transition_options" | "transition"
+            | "changelog" => client.call(command, data),
             "worklog" => {
                 let mut payload = data.clone();
                 if let Some(started) = data["local_started"]
@@ -416,7 +435,7 @@ mod tests {
         let settings = Settings::from_json(&json!({
             "site": "https://example.atlassian.net", "email": "jira@example.net", "board": "1"
         }));
-        let client = Arc::new(settings.client("fixture-token").unwrap());
+        let client = Arc::new(settings.client("fixture-token", None).unwrap());
         State {
             launch: "fixture-launch".into(),
             cookie: "fixture-cookie".into(),
@@ -424,6 +443,7 @@ mod tests {
             connection: Mutex::new(Connection {
                 settings,
                 client: Some(client),
+                rovo: false,
             }),
             prepared: Mutex::new(VecDeque::new()),
         }

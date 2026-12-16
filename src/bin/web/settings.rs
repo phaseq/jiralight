@@ -50,13 +50,14 @@ impl Settings {
         format!("{:016x}", hash.finish())
     }
 
-    pub fn client(&self, token: &str) -> Result<Client, String> {
+    pub fn client(&self, token: &str, rovo: Option<&str>) -> Result<Client, String> {
         let mut config = self.public();
         config["board"] = json!(self
             .board
             .parse::<u64>()
             .map_err(|_| "Enter a numeric Jira board ID.")?);
         config["token"] = json!(token);
+        config["rovo_token"] = json!(rovo);
         Client::from_json(&config.to_string())
     }
 
@@ -65,6 +66,18 @@ impl Settings {
             return None;
         }
         credentials::read(&self.account())
+    }
+
+    /// The separate token for Rovo search, if the user set it up.
+    pub fn rovo_token(&self) -> Option<String> {
+        if self.site.is_empty() || self.email.is_empty() {
+            return None;
+        }
+        credentials::read(&format!("{}/rovo", self.account()))
+    }
+
+    pub fn save_rovo(&self, token: &str) -> Result<(), String> {
+        credentials::write(&format!("{}/rovo", self.account()), &self.email, token)
     }
 
     pub fn save(&self, token: &str) -> Result<(), String> {

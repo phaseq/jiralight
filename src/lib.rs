@@ -4,6 +4,8 @@ mod download;
 mod media;
 mod people;
 mod prefetch;
+mod rovo;
+mod search;
 #[cfg(test)]
 mod tests;
 mod workflows;
@@ -13,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use jiff::{tz::TimeZone, Timestamp};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use ureq::http::{Response, Uri};
 use ureq::{Agent, Body};
@@ -26,6 +28,8 @@ pub struct Settings {
     token: String,
     board: u64,
     cloud_id: String,
+    /// Separate API token for Rovo search. Empty turns Rovo off.
+    rovo_token: String,
 }
 
 pub struct Client {
@@ -37,6 +41,11 @@ pub struct Client {
     board: u64,
     http: Agent,
     fields: Mutex<Option<Fields>>,
+    /// Key of the board's project. See `search`.
+    project: OnceLock<String>,
+    /// Authorization for Rovo search, if set up. See `rovo`.
+    rovo: Option<String>,
+    cloud: OnceLock<String>,
     cache: cache::Cache,
     workflows: workflows::Workflows,
     worklogs: worklogs::Worklogs,
@@ -68,6 +77,7 @@ impl Client {
             token: text("token"),
             board: data["board"].as_u64().ok_or(invalid)?,
             cloud_id: text("cloud_id"),
+            rovo_token: text("rovo_token"),
         })
     }
 
@@ -96,6 +106,12 @@ impl Client {
             }
             format!("https://api.atlassian.com/ex/jira/{cloud_id}")
         };
+        let basic = |token: &str| format!("Basic {}", STANDARD.encode(format!("{email}:{token}")));
+        let rovo_token = settings.rovo_token.trim();
+        let cloud = OnceLock::new();
+        if !cloud_id.is_empty() {
+            let _ = cloud.set(cloud_id.to_owned());
+        }
         let config = Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(120)))
@@ -105,10 +121,13 @@ impl Client {
         Ok(Self {
             site,
             api,
-            authorization: format!("Basic {}", STANDARD.encode(format!("{email}:{token}"))),
+            authorization: basic(token),
             board: settings.board,
             http: config.into(),
             fields: Mutex::new(None),
+            project: OnceLock::new(),
+            rovo: (!rovo_token.is_empty()).then(|| basic(rovo_token)),
+            cloud,
             cache: cache::Cache::default(),
             workflows: workflows::Workflows::default(),
             worklogs: worklogs::Worklogs::default(),
@@ -126,7 +145,24 @@ impl Client {
                 self.cache.clear();
                 Ok(Value::Null)
             }
-            "issues" => self.issues(number(data, "sprint")?),
+            "issues" => self.issues(if data["backlog"] == true {
+                None
+            } else {
+                Some(number(data, "sprint")?)
+            }),
+            "search" => self.search(data),
+            "rovo_search" => self.rovo_search(data),
+            "issues_by_key" => {
+                let keys: Vec<String> = data["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|key| valid_issue_key(key))
+                    .map(str::to_owned)
+                    .collect();
+                self.issues_by_key(&keys)
+            }
             "cached_detail" => {
                 let key = issue_key(data)?;
                 let (detail, _) = self.cache.lookup(&format!("issue:{key}"));
@@ -390,14 +426,17 @@ impl Client {
         Ok(json!(sprints))
     }
 
-    fn issues(&self, sprint: u64) -> Result<Value> {
+    /// Returns a sprint's issues, or the backlog's (issues without a sprint) for `None`.
+    fn issues(&self, sprint: Option<u64>) -> Result<Value> {
         let fields = self.field_map()?;
-        let mut columns = vec!["summary", "status", "assignee", "priority"];
-        columns.extend(fields.points.as_deref());
-        let columns = columns.join(",");
+        let columns = board_columns(&fields).join(",");
+        if sprint.is_none() {
+            return self.backlog(&fields, &columns);
+        }
         let path = format!(
-            "rest/software/1.0/board/{}/sprint/{sprint}/issue",
-            self.board
+            "rest/software/1.0/board/{}/sprint/{}/issue",
+            self.board,
+            sprint.unwrap_or_default()
         );
         let mut next = None;
         let mut issues = Vec::new();
@@ -411,14 +450,7 @@ impl Client {
                 .as_array()
                 .ok_or("Jira returned an unreadable issue list.")?
             {
-                let data = &issue["fields"];
-                issues.push(json!({
-                    "key": issue["key"], "summary": data["summary"], "status": data["status"]["name"],
-                    "assignee": data["assignee"]["displayName"], "assignee_id": data["assignee"]["accountId"],
-                    "status_id": data["status"]["id"],
-                    "priority": data["priority"]["name"],
-                    "points": field(data, &fields.points)
-                }));
+                issues.push(board_row(issue, &fields));
             }
             let token = page["nextPageToken"]
                 .as_str()
@@ -430,6 +462,38 @@ impl Client {
                 return Err("Jira repeated an issue page. Refresh the sprint to try again.".into());
             }
             next = token.map(str::to_owned);
+        }
+        Ok(json!({"issues": issues, "can_edit_points": fields.points.is_some()}))
+    }
+
+    /// Returns the board's backlog: its open issues that are in no sprint.
+    fn backlog(&self, fields: &Fields, columns: &str) -> Result<Value> {
+        let path = format!("rest/agile/1.0/board/{}/backlog", self.board);
+        let mut start = 0;
+        let mut issues = Vec::new();
+        loop {
+            let page = self.json(
+                "GET",
+                &path,
+                &[
+                    ("fields", columns),
+                    ("startAt", &start.to_string()),
+                    ("maxResults", "100"),
+                ],
+                None,
+            )?;
+            let values = page["issues"]
+                .as_array()
+                .ok_or("Jira returned an unreadable backlog.")?;
+            issues.extend(values.iter().map(|issue| board_row(issue, fields)));
+            start += values.len();
+            if values.is_empty()
+                || page["total"]
+                    .as_u64()
+                    .is_some_and(|total| start as u64 >= total)
+            {
+                break;
+            }
         }
         Ok(json!({"issues": issues, "can_edit_points": fields.points.is_some()}))
     }
@@ -1047,6 +1111,25 @@ fn uri_host(uri: &Uri) -> Option<String> {
         && !host.is_empty()
         && !authority.as_str().contains('@'))
     .then(|| host.to_ascii_lowercase())
+}
+
+/// The issue fields a table row needs.
+fn board_columns(fields: &Fields) -> Vec<&str> {
+    let mut columns = vec!["summary", "status", "assignee", "priority"];
+    columns.extend(fields.points.as_deref());
+    columns
+}
+
+/// Builds a table row from an issue with the fields of `board_columns`.
+fn board_row(issue: &Value, fields: &Fields) -> Value {
+    let data = &issue["fields"];
+    json!({
+        "id": issue["id"], "key": issue["key"], "summary": data["summary"],
+        "status": data["status"]["name"], "status_id": data["status"]["id"],
+        "assignee": data["assignee"]["displayName"], "assignee_id": data["assignee"]["accountId"],
+        "priority": data["priority"]["name"],
+        "points": field(data, &fields.points)
+    })
 }
 
 /// The issue fields the details need.
