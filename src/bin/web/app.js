@@ -6,6 +6,8 @@ const drafts = new Map();
 let csrf, settings, scope;
 const BACKLOG = "backlog";
 let sprints = [], issues = [], people = [], detail, selected, editingPoints;
+let sortColumn = "",
+  sortDescending = false;
 let allowPoints = false;
 let boardVersion = 0, detailVersion = 0, connectionVersion = 0, rollover;
 let composer, activeRowForm, stateRequest = 0, loadingStates = false;
@@ -272,12 +274,57 @@ function rowOf(key) {
   return [...byId("issues").children].find(row => row.dataset.key === key);
 }
 
+const sortValues = {
+  key: (issue) => issue.key,
+  summary: (issue) => issue.summary,
+  status: (issue) => issue.status,
+  assignee: (issue) => issue.assignee,
+  points: (issue) => issue.points,
+};
+
+function sortIssues(list) {
+  if (!sortColumn) return list;
+  const value = sortValues[sortColumn],
+    sign = sortDescending ? -1 : 1;
+  const missing = (v) => v == null || v === "";
+  return list.slice().sort((a, b) => {
+    const x = value(a),
+      y = value(b);
+    if (missing(x) || missing(y)) return missing(x) - missing(y);
+    if (typeof x === "number" && typeof y === "number") return sign * (x - y);
+    return (
+      sign *
+      String(x).localeCompare(String(y), undefined, {
+        numeric: true,
+        sensitivity: "base",
+      })
+    );
+  });
+}
+
+byId("issue-head").addEventListener("click", (event) => {
+  const header = event.target.closest("th button[data-sort]");
+  if (!header) return;
+  sortDescending = sortColumn === header.dataset.sort && !sortDescending;
+  sortColumn = header.dataset.sort;
+  for (const other of byId("issue-head").querySelectorAll(
+    "button[data-sort]",
+  )) {
+    const active = other.dataset.sort === sortColumn;
+    other.parentElement.setAttribute(
+      "aria-sort",
+      active ? (sortDescending ? "descending" : "ascending") : "none",
+    );
+  }
+  renderTable();
+});
+
 function renderTable() {
   // Background updates keep input that is still being edited.
   const form = activeRowForm, points = editingPoints;
   const focused = form?.node.contains(document.activeElement) ? document.activeElement : null;
   activeRowForm = editingPoints = null;
-  const rows = issues.filter(isVisible).map(issue => {
+  const rows = sortIssues(issues.filter(isVisible)).map((issue) => {
     const row = element("tr", null, selected === issue.key ? "selected" : "");
     row.dataset.key = issue.key;
     const key = button(issue.key, act(() => selectIssue(issue)), "link issue-key");
