@@ -49,6 +49,12 @@ impl People {
 
 fn fetch(client: &Client) -> Result<Vec<Person>> {
     const PAGE: usize = 1000;
+    let profile = client.json("GET", "rest/api/3/myself", &[], None)?;
+    let me = profile["accountId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("Jira did not identify your account.")?
+        .to_owned();
     let mut people = Vec::new();
     let mut start = 0;
     // Jira can return short pages after permission filtering, so stop at an empty page.
@@ -88,7 +94,8 @@ fn fetch(client: &Client) -> Result<Vec<Person>> {
                 }),
         );
     }
-    people.sort_by_cached_key(|person| person.name.to_lowercase());
+    // The current user comes first, then everyone else by name.
+    people.sort_by_cached_key(|person| (person.id != me, person.name.to_lowercase()));
     Ok(people)
 }
 

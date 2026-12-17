@@ -334,9 +334,11 @@ function renderTable() {
     state.setAttribute("aria-label", "Change state for " + issue.key);
     const points = allowPoints ? button(issue.points ?? "Set", () => editPoints(issue, row), "link") : element("span", issue.points ?? "—");
     if (allowPoints) points.setAttribute("aria-label", "Edit points for " + issue.key);
+    const assignee = button(issue.assignee || "Unassigned", act(() => editAssignee(issue)), "link edit-assignee");
+    assignee.setAttribute("aria-label", "Change assignee for " + issue.key);
     const work = button("Log work", () => logWork(issue), "log-work");
     work.setAttribute("aria-label", "Log work for " + issue.key);
-    for (const item of [key, element("span", issue.summary), state, element("span", issue.assignee || "Unassigned"), points, work]) {
+    for (const item of [key, element("span", issue.summary), state, assignee, points, work]) {
       const cell = element("td");
       cell.append(item);
       row.append(cell);
@@ -398,6 +400,25 @@ function editPoints(issue, row, value) {
     }
   });
   input.addEventListener("blur", () => { if (!input.readOnly) cancel(); });
+}
+
+async function editAssignee(issue) {
+  // Load people here if the startup load has not finished or failed.
+  if (!people.length) people = await api("users");
+  const choices = [["", "Unassigned"], ...people.map(person => [person.id, person.name])];
+  // Keep a current assignee who is not in the list, such as a deactivated account.
+  if (issue.assignee_id && !people.some(person => person.id === issue.assignee_id)) {
+    choices.splice(1, 0, [issue.assignee_id, issue.assignee]);
+  }
+  rowForm(issue, "Assign " + issue.key, "Assign", ".edit-assignee", form => {
+    field(form, "Assignee", "accountId", { choices, value: issue.assignee_id || "" });
+  }, async values => {
+    const accountId = values.get("accountId");
+    await api("assign", { key: issue.key, accountId: accountId || null });
+    notice("Assignee saved.");
+    editedIds.add(issue.id);
+    await loadIssues(byId("assignee").value, false);
+  });
 }
 
 function closeRowForm() {

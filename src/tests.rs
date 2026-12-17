@@ -853,6 +853,36 @@ fn opened_attachments_stay_cached_for_a_day() {
 }
 
 #[test]
+fn assignee_is_set_or_cleared_through_the_assign_endpoint() {
+    let assigned = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sent = assigned.clone();
+    let mut client = mock_client();
+    client.fixture = Some(Box::new(move |method, path, _query, payload| {
+        Ok(match (method, path) {
+            ("PUT", "/rest/api/3/issue/EX-1/assignee") => {
+                sent.lock().unwrap().push(payload.unwrap());
+                reply(204, Value::Null)
+            }
+            other => panic!("unexpected assign request: {other:?}"),
+        })
+    }));
+
+    client
+        .call("assign", &json!({"key": "EX-1", "accountId": "sam"}))
+        .unwrap();
+    client
+        .call("assign", &json!({"key": "EX-1", "accountId": null}))
+        .unwrap();
+    assert!(client
+        .call("assign", &json!({"key": "EX-1"}))
+        .is_err());
+    assert_eq!(
+        *assigned.lock().unwrap(),
+        [json!({"accountId": "sam"}), json!({"accountId": null})]
+    );
+}
+
+#[test]
 fn people_load_once_and_names_become_mentions() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let pages = std::sync::Arc::new(AtomicUsize::new(0));
@@ -862,6 +892,7 @@ fn people_load_once_and_names_become_mentions() {
     let mut client = mock_client();
     client.fixture = Some(Box::new(move |method, path, query, payload| {
         Ok(match (method, path) {
+            ("GET", "/rest/api/3/myself") => reply(200, json!({"accountId": "alex-smith"})),
             ("GET", "/rest/api/3/users/search") => {
                 counted.fetch_add(1, Ordering::Relaxed);
                 let query = pairs(query);
@@ -902,8 +933,9 @@ fn people_load_once_and_names_become_mentions() {
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["alex", "Alex Smith", "Dup Name", "Dup Name", "Sam"]);
-    assert_eq!(people[1]["id"], "alex-smith");
+    // The signed-in user comes first; everyone else stays sorted by name.
+    assert_eq!(names, ["Alex Smith", "alex", "Dup Name", "Dup Name", "Sam"]);
+    assert_eq!(people[0]["id"], "alex-smith");
     assert_eq!(client.call("users", &Value::Null).unwrap(), people);
     assert_eq!(pages.load(Ordering::Relaxed), 3);
 

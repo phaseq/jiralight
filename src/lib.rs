@@ -175,6 +175,7 @@ impl Client {
             "transition_options" => self.workflows.options(self, data),
             "today_work" => self.worklogs.today(self, worklogs::Day::current()?),
             "today_rollover" => Ok(json!(worklogs::Day::current()?.until())),
+            "assign" => self.assign(issue_key(data)?, data),
             "transition" | "points" | "worklog" => {
                 let key = issue_key(data)?;
                 let saved = match command {
@@ -701,6 +702,23 @@ impl Client {
             &[],
             Some(payload),
         )
+    }
+
+    /// Sets the assignee to a person's account ID, or clears it when `accountId` is null.
+    fn assign(&self, key: &str, data: &Value) -> Result<Value> {
+        let account = match data.get("accountId") {
+            Some(Value::Null) => Value::Null,
+            Some(Value::String(id)) if !id.is_empty() => json!(id),
+            _ => return Err("Choose a person to assign, or Unassigned.".into()),
+        };
+        let saved = self.json(
+            "PUT",
+            &format!("rest/api/3/issue/{key}/assignee"),
+            &[],
+            Some(json!({"accountId": account})),
+        )?;
+        self.cache.remove(&format!("issue:{key}"));
+        Ok(saved)
     }
 
     fn points(&self, key: &str, data: &Value) -> Result<Value> {
