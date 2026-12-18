@@ -10,7 +10,7 @@ Build the CLI with Rust on Windows or macOS:
 cargo build --locked --release --bin jiralight --target-dir build
 ```
 
-On Windows, run `build\release\jiralight.exe` from a terminal. On macOS, run `./build/release/jiralight`. Open the URL printed in the terminal. It starts with `http://127.0.0.1:43753/` and includes a session link for the current run. Keep the terminal command running while using JiraLight. Press Ctrl+C to stop the server. If another program uses port 43753, stop that program and start JiraLight again.
+On Windows, run `build\release\jiralight.exe` from a terminal. On macOS, run `./build/release/jiralight`. Open `http://127.0.0.1:43753/` in your browser. The address is always the same, and the server accepts requests only from the local machine. Keep the terminal command running while using JiraLight. Press Ctrl+C to stop the server. If another program uses port 43753, stop that program and start JiraLight again.
 
 ## Connect to Jira
 

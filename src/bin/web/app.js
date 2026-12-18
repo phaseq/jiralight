@@ -103,10 +103,7 @@ function settingsDialog() {
 }
 
 async function boot() {
-  // A fragment does not reach the HTTP server or get sent in Referer headers.
-  const launch = location.hash.slice(1);
-  if (launch) history.replaceState(null, "", "/");
-  const session = await api("session", { launch });
+  const session = await api("session");
   ({ csrf, settings, scope, rovo } = session);
   byId("settings-button").disabled = false;
   if (session.connected) await loadBoard();

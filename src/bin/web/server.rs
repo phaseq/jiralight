@@ -16,7 +16,6 @@ type Reply = Response<Box<dyn Read + Send>>;
 type Result<T> = std::result::Result<T, String>;
 
 struct State {
-    launch: String,
     cookie: String,
     csrf: String,
     connection: Mutex<Connection>,
@@ -50,7 +49,6 @@ pub fn run() -> Result<()> {
         .map(Arc::new);
     let rovo = settings.rovo_token().is_some();
     let state = State {
-        launch: secret()?,
         cookie: secret()?,
         csrf: secret()?,
         connection: Mutex::new(Connection {
@@ -60,7 +58,7 @@ pub fn run() -> Result<()> {
         }),
         prepared: Mutex::new(VecDeque::new()),
     };
-    println!("{ORIGIN}/#{}", state.launch);
+    println!("{ORIGIN}/");
     io::stdout().flush().map_err(|error| error.to_string())?;
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -141,7 +139,7 @@ impl State {
             return error(403, "This request must come from the JiraLight page.");
         }
         if command == "session" {
-            return self.session(request);
+            return self.session();
         }
         if !self.authenticated(request)
             || request_header(request, "X-JiraLight-CSRF") != Some(&self.csrf)
@@ -162,14 +160,9 @@ impl State {
         })
     }
 
-    fn session(&self, request: &mut Request) -> Reply {
-        let data = match read_json(request) {
-            Ok(data) => data,
-            Err(message) => return error(400, &message),
-        };
-        if !self.authenticated(request) && data["launch"].as_str() != Some(&self.launch) {
-            return error(403, "Open the link printed by JiraLight in the terminal.");
-        }
+    /// Starts the local session. `handle` has already checked the loopback Host and the
+    /// JiraLight Origin, so only pages served by this process can reach it.
+    fn session(&self) -> Reply {
         let connection = self.connection.lock().unwrap();
         json_reply(
             200,
@@ -437,7 +430,6 @@ mod tests {
         }));
         let client = Arc::new(settings.client("fixture-token", None).unwrap());
         State {
-            launch: "fixture-launch".into(),
             cookie: "fixture-cookie".into(),
             csrf: "fixture-csrf".into(),
             connection: Mutex::new(Connection {
@@ -472,11 +464,10 @@ mod tests {
     }
 
     #[test]
-    fn session_requires_loopback_host_origin_and_launch_token() {
+    fn session_requires_loopback_host_and_origin() {
         let state = test_state();
         let request = "POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:43753\r\nOrigin: http://127.0.0.1:43753\r\nContent-Type: application/json";
-        assert!(send(&state, request, "{}").starts_with("HTTP/1.1 403"));
-        let response = send(&state, request, r#"{"launch":"fixture-launch"}"#);
+        let response = send(&state, request, "{}");
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.contains("jiralight_session=fixture-cookie"));
         assert!(response.contains("HttpOnly"));
@@ -484,7 +475,7 @@ mod tests {
         assert!(send(
             &state,
             &request.replace("Host: 127.0.0.1:43753", "Host: attacker.invalid"),
-            r#"{"launch":"fixture-launch"}"#
+            "{}"
         )
         .starts_with("HTTP/1.1 400"));
         assert!(send(
@@ -493,7 +484,7 @@ mod tests {
                 "Origin: http://127.0.0.1:43753",
                 "Origin: http://attacker.invalid"
             ),
-            r#"{"launch":"fixture-launch"}"#
+            "{}"
         )
         .starts_with("HTTP/1.1 403"));
     }
