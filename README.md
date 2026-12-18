@@ -27,7 +27,7 @@ In **Settings**, enter the Jira Cloud site URL, your Atlassian email and API tok
 - Compose a comment or reply in the issue pane with **Add comment** or **Reply**. **Preview** shows the formatting and line breaks that JiraLight will send to Jira. Use **@ Mention** to pick an account.
 - Open or download attachments in the browser. Files embedded in a description or comment link to their attachment. The browser caches image previews privately for reuse. **Open in Jira** opens the issue in another tab.
 
-Posting threaded replies relies on an undocumented Jira field. JiraLight reports when Jira creates a new top-level comment for a reply. [ADR 0006](docs/adr/0006-comment-threads-and-mentions.md)
+Posting threaded replies relies on an undocumented Jira field. JiraLight reports when Jira creates a new top-level comment for a reply. See [comment threads and mentions](docs/adr/README.md#7-comment-threads-and-mentions).
 
 ## Verify
 

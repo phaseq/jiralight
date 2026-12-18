@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Jira requests running at the same time for one task (ADR 0005).
+/// Jira requests running at the same time for one task (see docs/adr/README.md, "Background loading and prefetching").
 const WORKERS: usize = 4;
 
 impl Client {

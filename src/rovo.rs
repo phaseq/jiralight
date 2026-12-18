@@ -1,4 +1,4 @@
-//! Finds issues by meaning with the `search` tool of Atlassian's MCP server (ADR 0011).
+//! Finds issues by meaning with the `search` tool of Atlassian's MCP server (see docs/adr/README.md, "Search and Ask Rovo").
 //! Each search can cost Rovo credits, so nothing here repeats a search on its own.
 
 use crate::{board_columns, board_row, is_uuid, string, valid_issue_key, Client, Result};
