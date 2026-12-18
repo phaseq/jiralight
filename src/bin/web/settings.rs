@@ -58,7 +58,17 @@ impl Settings {
             .map_err(|_| "Enter a numeric Jira board ID.")?);
         config["token"] = json!(token);
         config["rovo_token"] = json!(rovo);
-        Client::from_json(&config.to_string())
+        let client = Client::from_json(&config.to_string())?;
+        // One file per site, next to the settings file.
+        let site: String = self
+            .site
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+            .collect();
+        if let Ok(path) = path() {
+            client.set_inbox_file(path.with_file_name(format!("notifications-{site}.json")));
+        }
+        Ok(client)
     }
 
     pub fn token(&self) -> Option<String> {

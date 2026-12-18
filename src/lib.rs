@@ -1,6 +1,7 @@
 mod cache;
 mod comment;
 mod download;
+mod inbox;
 mod media;
 mod people;
 mod prefetch;
@@ -50,6 +51,7 @@ pub struct Client {
     workflows: workflows::Workflows,
     worklogs: worklogs::Worklogs,
     people: people::People,
+    inbox: inbox::Inbox,
     /// Cache for attachments opened in a viewer. See `download::opened_files`.
     files: std::path::PathBuf,
     #[cfg(test)]
@@ -79,6 +81,11 @@ impl Client {
             cloud_id: text("cloud_id"),
             rovo_token: text("rovo_token"),
         })
+    }
+
+    /// Keeps the notification read marks in `path`. See `inbox`.
+    pub fn set_inbox_file(&self, path: std::path::PathBuf) {
+        self.inbox.set_file(path);
     }
 
     pub fn new(settings: Settings) -> Result<Self> {
@@ -132,6 +139,7 @@ impl Client {
             workflows: workflows::Workflows::default(),
             worklogs: worklogs::Worklogs::default(),
             people: people::People::default(),
+            inbox: inbox::Inbox::default(),
             files: download::opened_files(&host),
             #[cfg(test)]
             fixture: None,
@@ -203,6 +211,8 @@ impl Client {
             }
             "changelog" => self.changelog(issue_key(data)?, data),
             "users" => self.people.load(self),
+            "inbox" => self.inbox.list(self),
+            "inbox_read" => self.inbox.mark(data),
             "download" => self.download(data),
             "attachment_file" => self.attachment_file(data),
             "download_all" => self.download_all(data),
@@ -1041,6 +1051,10 @@ fn plain_text(value: &Value) -> (String, bool) {
                     .is_some_and(|marks| !marks.is_empty());
             }
             Some("hardBreak") => text.push('\n'),
+            // A mention keeps its name, such as "@Alex", in its attributes.
+            Some("mention" | "emoji") => {
+                text.push_str(node["attrs"]["text"].as_str().unwrap_or_default())
+            }
             _ => {
                 *formatted = true;
                 for child in node["content"].as_array().into_iter().flatten() {

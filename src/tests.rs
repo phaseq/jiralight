@@ -1428,3 +1428,114 @@ fn rovo_explains_setup_problems_and_unknown_inputs() {
     client.rovo = None;
     assert!(ask(&client).contains("Settings"));
 }
+
+#[test]
+fn notifications_list_mentions_and_comments_and_track_read_marks() {
+    let now = jiff::Timestamp::now().to_string();
+    let mut client = mock_client();
+    client.fixture = Some(Box::new(move |method, path, _query, payload| {
+        let payload = payload.unwrap_or(Value::Null);
+        Ok(match (method, path) {
+            ("GET", "/rest/api/3/myself") => reply(200, json!({"accountId": "me-id"})),
+            ("GET", "/rest/agile/1.0/board/42") => {
+                reply(200, json!({"location": {"projectKey": "EX"}}))
+            }
+            ("POST", "/rest/api/3/search/jql") => {
+                let jql = payload["jql"].as_str().unwrap_or_default();
+                let issue = |key: &str| {
+                    // EX-1 mentions the user in its description, EX-2 does not.
+                    let description = if key == "EX-1" {
+                        json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+                            {"type": "text", "text": "Needs a review by "},
+                            {"type": "mention", "attrs": {"id": "me-id", "text": "@Me"}}
+                        ]}]})
+                    } else {
+                        json!({"type": "doc", "content": []})
+                    };
+                    json!({"key": key, "id": if key == "EX-1" { "1001" } else { "1002" },
+                        "fields": {"summary": format!("Summary {key}"), "updated": "2026-12-18T10:00:00.000Z",
+                                   "description": description}})
+                };
+                let issues = if jql.starts_with("project") {
+                    vec![issue("EX-1"), issue("EX-2")]
+                } else {
+                    vec![issue("EX-1")]
+                };
+                reply(200, json!({"issues": issues, "isLast": true}))
+            }
+            ("GET", "/rest/api/3/issue/EX-1/comment") => reply(200, json!({"total": 2, "comments": [
+                {"id": "101", "author": {"accountId": "other-id", "displayName": "Alex"},
+                 "created": now, "body": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Looks good"}]}]}},
+                {"id": "102", "author": {"accountId": "me-id", "displayName": "Me"},
+                 "created": now, "body": {"type": "doc", "content": []}}
+            ]})),
+            ("GET", "/rest/api/3/issue/EX-2/comment") => reply(200, json!({"total": 2, "comments": [
+                {"id": "201", "author": {"accountId": "morgan-id", "displayName": "Morgan"},
+                 "created": now, "body": {"type": "doc", "content": [{"type": "paragraph", "content": [
+                    {"type": "text", "text": "Please check "},
+                    {"type": "mention", "attrs": {"id": "me-id", "text": "@Me"}}
+                 ]}]}},
+                {"id": "202", "author": {"accountId": "morgan-id", "displayName": "Morgan"},
+                 "created": now, "body": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Unrelated"}]}]}}
+            ]})),
+            _ => panic!("unexpected Jira request {method} {path}"),
+        })
+    }));
+
+    let list = client.call("inbox", &json!({})).unwrap();
+    assert_eq!(list["unread"], 3);
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    // The mention in EX-2 is an item even though the user is not involved in EX-2.
+    assert!(items.iter().any(|item| item["comment"] == "201"
+        && item["reason"] == "mention"
+        && item["key"] == "EX-2"
+        && item["text"].as_str().unwrap().contains("@Me")));
+    // EX-1 is the user's issue, so the comment by someone else is a notification.
+    assert!(items.iter().any(|item| item["comment"] == "101"
+        && item["reason"] == "comment"
+        && item["read"] == false));
+    // A mention in the description jumps to the description, not to a comment.
+    let description = items
+        .iter()
+        .find(|item| item["description"] == true)
+        .expect("description mention");
+    assert_eq!(description["key"], "EX-1");
+    assert!(description["comment"].is_null());
+    let description_id = description["id"].as_str().unwrap().to_owned();
+    assert!(description_id.starts_with("desc-1001-"));
+    // The user's own comments and uninvolved comments are not notifications.
+    assert!(!items.iter().any(|item| item["comment"] == "102" || item["comment"] == "202"));
+
+    client
+        .call("inbox_read", &json!({"ids": ["201"], "read": true}))
+        .unwrap();
+    let list = client.call("inbox", &json!({})).unwrap();
+    assert_eq!(list["unread"], 2);
+    let marked = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["comment"] == "201")
+        .unwrap();
+    assert_eq!(marked["read"], true);
+
+    client
+        .call("inbox_read", &json!({"ids": [description_id.clone()], "read": true}))
+        .unwrap();
+    assert_eq!(client.call("inbox", &json!({})).unwrap()["unread"], 1);
+
+    client
+        .call("inbox_read", &json!({"ids": ["201", description_id], "read": false}))
+        .unwrap();
+    assert_eq!(client.call("inbox", &json!({})).unwrap()["unread"], 3);
+}
+
+#[test]
+fn plain_text_keeps_mention_names() {
+    let body = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "mention", "attrs": {"id": "me-id", "text": "@Fabian Beckmann"}},
+        {"type": "text", "text": " please look"}
+    ]}]});
+    assert_eq!(plain_text(&body).0, "@Fabian Beckmann please look");
+}

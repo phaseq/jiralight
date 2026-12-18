@@ -224,7 +224,7 @@ impl State {
             "sprints" | "issues" | "search" | "rovo_search" | "issues_by_key" | "cached_detail"
             | "detail" | "clear_cache" | "prefetch_details" | "resolve_media" | "today_work"
             | "today_rollover" | "users" | "points" | "transition_options" | "transition"
-            | "changelog" | "assign" => client.call(command, data),
+            | "changelog" | "assign" | "inbox" | "inbox_read" => client.call(command, data),
             "worklog" => {
                 let mut payload = data.clone();
                 if let Some(started) = data["local_started"]

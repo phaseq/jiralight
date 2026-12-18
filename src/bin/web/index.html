@@ -23,6 +23,7 @@
     </form>
     <div class="top-actions">
       <span id="today" aria-live="polite"></span>
+      <button id="inbox-button" type="button" disabled>Notifications <span id="inbox-count" class="badge" hidden>0</span></button>
       <button id="refresh" type="button" disabled>Refresh</button>
       <button id="settings-button" type="button" disabled>Settings</button>
     </div>
@@ -30,17 +31,26 @@
   <main>
     <p id="notice" role="status" aria-live="polite"></p>
     <section id="workspace" aria-label="Sprint workspace" hidden>
-      <section class="board" aria-labelledby="board-title">
+      <section class="board" id="board" aria-labelledby="board-title">
         <h1 id="board-title">Sprint issues</h1>
         <div class="filters">
           <button id="search-close" type="button" hidden>Back to sprint</button>
           <label id="sprint-filter">Sprint <select id="sprint"></select></label>
-          <label>Assignee <select id="assignee"></select></label>
+          <label id="assignee-filter">Assignee <select id="assignee"></select></label>
+          <label id="inbox-filter" hidden><input id="inbox-unread-only" type="checkbox" checked> Show only unread</label>
+          <button id="inbox-read-all" type="button" hidden disabled>Mark all as read</button>
+          <button id="inbox-back" type="button" hidden>Back to sprint</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" id="board-table">
           <table>
             <thead id="issue-head"><tr><th scope="col"><button class="sort" type="button" data-sort="key">Issue</button></th><th scope="col"><button class="sort" type="button" data-sort="summary">Summary</button></th><th scope="col"><button class="sort" type="button" data-sort="status">State</button></th><th scope="col"><button class="sort" type="button" data-sort="assignee">Assignee</button></th><th scope="col"><button class="sort" type="button" data-sort="points">Points</button></th><th scope="col"><span class="visually-hidden">Log work</span></th></tr></thead>
             <tbody id="issues"></tbody>
+          </table>
+        </div>
+        <div class="table-wrap" id="inbox-table" hidden>
+          <table>
+            <thead><tr><th scope="col">Issue</th><th scope="col">Notification</th><th scope="col"><span class="visually-hidden">Mark read</span></th></tr></thead>
+            <tbody id="notifications"></tbody>
           </table>
         </div>
       </section>

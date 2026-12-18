@@ -76,7 +76,7 @@ impl Client {
     }
 
     /// The key of the board's project, looked up once. A board can also belong to a person.
-    fn project_key(&self) -> Option<&str> {
+    pub(crate) fn project_key(&self) -> Option<&str> {
         if self.project.get().is_none() {
             let path = format!("rest/agile/1.0/board/{}", self.board);
             let board = self.json("GET", &path, &[], None).ok()?;

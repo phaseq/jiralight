@@ -2,6 +2,7 @@
 
 const byId = id => document.getElementById(id);
 const issuePane = byId("issue");
+let inboxItems = [], inboxUnread = 0, inboxView = false, inboxMessage = "";
 const drafts = new Map();
 let csrf, settings, scope;
 const BACKLOG = "backlog";
@@ -106,8 +107,10 @@ async function boot() {
   const session = await api("session");
   ({ csrf, settings, scope, rovo } = session);
   byId("settings-button").disabled = false;
-  if (session.connected) await loadBoard();
-  else settingsDialog();
+  if (session.connected) {
+    await loadBoard();
+    void loadInbox();
+  } else settingsDialog();
 }
 
 async function loadBoard() {
@@ -116,6 +119,7 @@ async function loadBoard() {
   byId("search").hidden = false;
   byId("ask-rovo").hidden = !rovo;
   byId("refresh").disabled = false;
+  byId("inbox-button").disabled = false;
   const saved = preferences();
   notice("Loading sprints…");
   const result = await api("sprints", { selected: Number(saved.sprint) || null });
@@ -571,7 +575,7 @@ async function selectIssue(issue, render = true, force = false) {
   }
   selected = issue.key;
   if (render) {
-    for (const row of byId("issues").querySelectorAll("[data-key]")) {
+    for (const row of document.querySelectorAll("#issues [data-key], #notifications [data-key]")) {
       const current = row.dataset.key === selected;
       row.classList.toggle("selected", current);
       const key = row.querySelector(".issue-key");
@@ -717,6 +721,8 @@ function renderIssue() {
   if (!current.comments.length) comments.append(element("p", "No comments.", "muted"));
   for (const comment of current.comments) {
     const node = element("div", null, comment.reply ? "comment reply" : "comment");
+    node.id = "comment-" + comment.id;
+    node.dataset.commentId = String(comment.id);
     const head = element("header", null, "comment-head");
     head.append(element("strong", comment.author || "Unknown author"));
     if (comment.created) {
@@ -730,7 +736,9 @@ function renderIssue() {
     comments.append(node);
   }
   const description = current.description.length ? richText(current.description) : element("p", "No description.", "muted");
-  issuePane.replaceChildren(heading, section("Description", description), section("Details", fields));
+  const descriptionSection = section("Description", description);
+  descriptionSection.id = "issue-description";
+  issuePane.replaceChildren(heading, descriptionSection, section("Details", fields));
   if (attachments.children.length) {
     const group = element("div");
     if (attachments.children.length > 1) {
@@ -743,6 +751,7 @@ function renderIssue() {
   }
   issuePane.append(section("Comments", comments));
   if (composer?.issue === current.key && composer.node) composerSlot.append(composer.node);
+  paintPending();
 }
 
 function editChangelog(container, current) {
@@ -948,6 +957,124 @@ byId("refresh").addEventListener("click", act(async () => {
     const issue = issues.find(issue => issue.key === selected) || { key: selected };
     await selectIssue(issue, true, true);
   }
+  void loadInbox();
 }));
+
+// Notifications: comments that mention you, or new comments on your issues. The list
+// replaces the sprint table while it is open, and the issue details stay on the right.
+function setInboxCount(count) {
+  inboxUnread = Math.max(0, count);
+  const badge = byId("inbox-count");
+  badge.textContent = inboxUnread > 99 ? "99+" : String(inboxUnread);
+  badge.hidden = inboxUnread === 0;
+  byId("inbox-button").setAttribute("aria-label", inboxUnread ? `Notifications, ${inboxUnread} unread` : "Notifications");
+}
+
+function showInbox(show) {
+  inboxView = show;
+  byId("board").classList.toggle("inbox-mode", show);
+  byId("board-table").hidden = show;
+  byId("inbox-table").hidden = !show;
+  byId("inbox-filter").hidden = !show;
+  byId("inbox-read-all").hidden = !show;
+  byId("inbox-back").hidden = !show;
+  byId("inbox-button").setAttribute("aria-pressed", String(show));
+  byId("board-title").textContent = show ? "Notifications" : byId("sprint").value === BACKLOG ? "Backlog issues" : "Sprint issues";
+  if (!show) return;
+  if (query) void closeSearch();
+  inboxMessage = inboxItems.length ? "" : "Loading notifications…";
+  renderInbox();
+  void loadInbox();
+}
+
+async function loadInbox() {
+  const generation = connectionVersion;
+  try {
+    const result = await api("inbox");
+    if (generation !== connectionVersion) return;
+    inboxItems = result.items;
+    inboxMessage = "";
+    setInboxCount(result.unread);
+  } catch (error) {
+    if (generation !== connectionVersion) return;
+    inboxMessage = error.message;
+  }
+  if (inboxView) renderInbox();
+  paintPending();
+}
+
+function renderInbox() {
+  const onlyUnread = byId("inbox-unread-only").checked;
+  const shown = inboxItems.filter(item => !onlyUnread || !item.read);
+  const rows = shown.map(inboxRow);
+  if (!rows.length) {
+    const cell = element("td", inboxMessage || (onlyUnread ? "No unread notifications." : "No notifications in the last 14 days."), "muted");
+    cell.colSpan = 3;
+    const placeholder = element("tr");
+    placeholder.append(cell);
+    rows.push(placeholder);
+  }
+  byId("notifications").replaceChildren(...rows);
+  byId("inbox-read-all").disabled = !inboxItems.some(item => !item.read);
+}
+
+function inboxRow(item) {
+  const row = element("tr", null, (item.read ? "" : "unread ") + (selected === item.key ? "selected" : ""));
+  row.dataset.key = item.key;
+  const open = () => openNotification(item);
+  const key = button(item.key, act(open), "link issue-key");
+  key.setAttribute("aria-label", "View " + item.key + ": " + item.summary);
+  if (selected === item.key) key.setAttribute("aria-current", "true");
+  const preview = button(item.text, act(open), "inbox-snippet");
+  preview.title = item.summary;
+  // OK marks an unread notification as read. Undo brings a read one back.
+  const read = !item.read;
+  const action = button(read ? "OK" : "Undo", act(() => markNotifications([item], read)), "inbox-action");
+  action.title = read ? "Mark as read" : "Mark as unread";
+  action.setAttribute("aria-label", action.title + ": " + item.key);
+  for (const content of [key, preview, action]) {
+    const cell = element("td");
+    cell.append(content);
+    row.append(cell);
+  }
+  return row;
+}
+
+// Opens the issue and jumps to the mention: the description, or the comment.
+async function openNotification(item) {
+  await selectIssue({ key: item.key }, true);
+  const target = item.description ? byId("issue-description") : document.getElementById("comment-" + item.comment);
+  if (!target) return;
+  target.scrollIntoView({ block: "center" });
+  target.classList.add("focused");
+  setTimeout(() => target.classList.remove("focused"), 1600);
+}
+
+// Marks the comments and description that still have an unread notification.
+function paintPending() {
+  const comments = new Set(inboxItems.filter(item => !item.read && item.comment).map(item => String(item.comment)));
+  const description = inboxItems.some(item => !item.read && item.description && item.key === selected);
+  for (const node of issuePane.querySelectorAll("[data-comment-id]")) {
+    node.classList.toggle("pending", comments.has(node.dataset.commentId));
+  }
+  byId("issue-description")?.classList.toggle("pending", description);
+}
+
+async function markNotifications(items, read) {
+  const changed = items.filter(item => item.read !== read);
+  if (!changed.length) return;
+  await api("inbox_read", { ids: changed.map(item => item.id), read });
+  for (const item of changed) item.read = read;
+  setInboxCount(inboxUnread + (read ? -changed.length : changed.length));
+  renderInbox();
+  paintPending();
+}
+
+byId("inbox-button").addEventListener("click", act(() => showInbox(!inboxView)));
+byId("inbox-back").addEventListener("click", () => showInbox(false));
+byId("inbox-unread-only").addEventListener("change", renderInbox);
+byId("inbox-read-all").addEventListener("click", act(() => markNotifications(inboxItems, true)));
+// Keeps the count current while the board is open.
+window.setInterval(() => { if (!byId("refresh").disabled) void loadInbox(); }, 5 * 60 * 1000);
 
 void act(boot)();
